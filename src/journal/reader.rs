@@ -398,11 +398,18 @@ fn priority_to_level(priority: u8) -> EventLevel {
     }
 }
 
+/// Maps one resolved entry onto the generic [`EventRecord`]. A header field the entry does not
+/// state stays `None` rather than taking a made-up default: journald has no event ID, so
+/// `event_id` is always `None`; `severity` is `None` without a parseable `PRIORITY`; `provider`
+/// is the first non-empty `SYSLOG_IDENTIFIER`/`_COMM`, else `None`; `computer` is `_HOSTNAME`
+/// when present. `severity` holds the Windows-style level [`priority_to_level`] maps `PRIORITY`
+/// onto (so [`EventRecord::level`] and level queries work); the exact `PRIORITY` text is kept in
+/// `data` like every other field.
 fn resolved_entry_to_event_record(header: &Header, entry: &ResolvedEntry) -> EventRecord {
     let mut data = std::collections::BTreeMap::new();
-    let mut level = EventLevel::Information;
-    let mut provider = String::new();
-    let mut computer = String::new();
+    let mut severity = None;
+    let mut provider: Option<String> = None;
+    let mut computer = None;
     for f in &entry.fields {
         let value = f
             .value_utf8
@@ -411,11 +418,13 @@ fn resolved_entry_to_event_record(header: &Header, entry: &ResolvedEntry) -> Eve
         match f.raw_name.as_str() {
             "PRIORITY" => {
                 if let Ok(p) = value.parse::<u8>() {
-                    level = priority_to_level(p);
+                    severity = Some(priority_to_level(p).id());
                 }
             }
-            "SYSLOG_IDENTIFIER" | "_COMM" if provider.is_empty() => provider = value.clone(),
-            "_HOSTNAME" => computer = value.clone(),
+            "SYSLOG_IDENTIFIER" | "_COMM" if provider.is_none() && !value.is_empty() => {
+                provider = Some(value.clone())
+            }
+            "_HOSTNAME" => computer = Some(value.clone()),
             _ => {}
         }
         data.insert(
@@ -425,11 +434,11 @@ fn resolved_entry_to_event_record(header: &Header, entry: &ResolvedEntry) -> Eve
     }
     EventRecord {
         record_id: entry.seqnum,
-        event_id: 0,
+        event_id: None,
         timestamp: ForensicTimestamp::from_unix_micros(entry.realtime as i64),
         provider,
-        channel: channel_name(header),
-        level,
+        channel: Some(channel_name(header)),
+        severity,
         computer,
         user_sid: None,
         data,
@@ -517,6 +526,67 @@ mod tests {
         assert_ne!(
             String::from_utf8_lossy(name).into_owned().into_bytes(),
             name
+        );
+    }
+
+    fn test_header() -> Header {
+        let mut bytes = header::SIGNATURE.to_vec();
+        bytes.resize(184, 0);
+        header::parse(&bytes).unwrap()
+    }
+
+    fn test_entry(fields: &[(&str, &str)]) -> ResolvedEntry {
+        ResolvedEntry {
+            offset: 0,
+            seqnum: 7,
+            realtime: 1_700_000_000_000_000,
+            monotonic: 0,
+            boot_id: [0; 16],
+            recovery_only: false,
+            fields: fields
+                .iter()
+                .map(|(name, value)| ResolvedField {
+                    raw_name: name.to_string(),
+                    name_raw: name.as_bytes().to_vec(),
+                    value_utf8: Some(value.to_string()),
+                    value_raw: value.as_bytes().to_vec(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn an_entry_without_header_fields_leaves_them_none() {
+        let record =
+            resolved_entry_to_event_record(&test_header(), &test_entry(&[("MESSAGE", "x")]));
+        assert_eq!(record.record_id, 7);
+        assert_eq!(record.event_id, None);
+        assert_eq!(record.provider, None);
+        assert_eq!(record.severity, None);
+        assert_eq!(record.level(), None);
+        assert_eq!(record.computer, None);
+        assert!(record
+            .channel
+            .as_deref()
+            .is_some_and(|c| c.starts_with("journal:")));
+    }
+
+    #[test]
+    fn an_entry_maps_priority_identifier_and_hostname() {
+        let entry = test_entry(&[
+            ("SYSLOG_IDENTIFIER", ""),
+            ("_COMM", "sshd"),
+            ("PRIORITY", "3"),
+            ("_HOSTNAME", "web01"),
+        ]);
+        let record = resolved_entry_to_event_record(&test_header(), &entry);
+        assert_eq!(record.event_id, None);
+        assert_eq!(record.provider.as_deref(), Some("sshd"));
+        assert_eq!(record.level(), Some(EventLevel::Error));
+        assert_eq!(record.computer.as_deref(), Some("web01"));
+        assert_eq!(
+            record.data.get("PRIORITY"),
+            Some(&Field::Text(Text::Owned("3".to_string())))
         );
     }
 

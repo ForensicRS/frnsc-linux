@@ -1,7 +1,7 @@
 //! systemd, SysV, LSB and xinetd service definitions, and [`UnitsParserFactory`], the
 //! [`ArtifactParserFactory`] that resolves `LinuxSystemdServices`/`LinuxServices`/
 //! `LinuxSysVInit`/`LinuxLSBInit`/`LinuxXinetd` through the run's artifact catalog (no hardcoded
-//! paths) and emits `Artifact::Linux(LinuxArtifacts::Service(_))` records.
+//! paths) and emits `Artifact::from(LinuxArtifacts::Service(_))` records.
 //!
 //! # `LinuxServices` is a router, not a fifth format
 //!
@@ -109,7 +109,7 @@ fn new_record(
     let provenance = source.mint(acquisition, Recovery::Allocated);
     ForensicData::new(
         host,
-        Artifact::Linux(LinuxArtifacts::Service(linux_service(kind))),
+        Artifact::from(LinuxArtifacts::Service(linux_service(kind))),
         provenance,
     )
 }
@@ -433,10 +433,10 @@ impl Default for UnitsParserFactory {
                 env!("CARGO_PKG_VERSION"),
             )
             .with_artifacts(vec![
-                Artifact::Linux(LinuxArtifacts::Service(LinuxService::SystemD)),
-                Artifact::Linux(LinuxArtifacts::Service(LinuxService::SysV)),
-                Artifact::Linux(LinuxArtifacts::Service(LinuxService::InitD)),
-                Artifact::Linux(LinuxArtifacts::Service(LinuxService::Other(
+                Artifact::from(LinuxArtifacts::Service(LinuxService::SystemD)),
+                Artifact::from(LinuxArtifacts::Service(LinuxService::SysV)),
+                Artifact::from(LinuxArtifacts::Service(LinuxService::InitD)),
+                Artifact::from(LinuxArtifacts::Service(LinuxService::Other(
                     "xinetd".to_string(),
                 ))),
             ])
@@ -776,10 +776,9 @@ mod factory_tests {
         let records: Vec<&ForensicData> = items.iter().filter_map(|i| i.as_ref().ok()).collect();
         assert!(items.iter().all(|i| i.is_ok()));
         assert_eq!(records.len(), 3);
-        assert!(records
-            .iter()
-            .all(|r| r.artifact()
-                == &Artifact::Linux(LinuxArtifacts::Service(LinuxService::SystemD))));
+        assert!(records.iter().all(
+            |r| r.artifact() == &Artifact::from(LinuxArtifacts::Service(LinuxService::SystemD))
+        ));
         assert!(records
             .iter()
             .all(|r| field(r, SERVICE_NAME) == Some("example")));
@@ -798,7 +797,7 @@ mod factory_tests {
         assert_eq!(field(records[0], SERVICE_NAME), Some("apache2"));
         assert_eq!(
             records[0].artifact(),
-            &Artifact::Linux(LinuxArtifacts::Service(LinuxService::InitD))
+            &Artifact::from(LinuxArtifacts::Service(LinuxService::InitD))
         );
     }
 
@@ -812,7 +811,7 @@ mod factory_tests {
         // Still reported as `has_header: false` (there is no complete header to parse), but
         // unlike a script with no header at all, the truncation itself surfaces as an Err item
         // rather than being folded away silently.
-        assert_eq!(records[0].field_as_u64(field::LSB_HAS_HEADER), Some(0));
+        assert_eq!(records[0].field_as_bool(field::LSB_HAS_HEADER), Some(false));
         assert!(items.iter().any(|i| i.is_err()));
     }
 
@@ -827,7 +826,7 @@ mod factory_tests {
         assert_eq!(records[0].field_as_u64(field::RC_SEQUENCE), Some(20));
         assert_eq!(
             records[0].artifact(),
-            &Artifact::Linux(LinuxArtifacts::Service(LinuxService::SysV))
+            &Artifact::from(LinuxArtifacts::Service(LinuxService::SysV))
         );
     }
 
@@ -847,7 +846,7 @@ mod factory_tests {
             .any(|r| field(r, field::XINETD_KEY) == Some("server")
                 && field(r, field::XINETD_VALUE) == Some("/usr/sbin/sshd")));
         assert!(records.iter().all(|r| r.artifact()
-            == &Artifact::Linux(LinuxArtifacts::Service(LinuxService::Other(
+            == &Artifact::from(LinuxArtifacts::Service(LinuxService::Other(
                 "xinetd".to_string()
             )))));
     }

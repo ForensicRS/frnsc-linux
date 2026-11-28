@@ -250,7 +250,7 @@ fn line_record(
     let provenance = ctx.source.mint(ctx.acquisition, Recovery::Allocated);
     let mut data = ForensicData::new(
         ctx.host,
-        Artifact::Linux(LinuxArtifacts::Log("containers".to_string())),
+        Artifact::from(LinuxArtifacts::Log("containers".to_string())),
         provenance,
     );
     data.set(ARTIFACT_PATH, ctx.path.as_str().to_string());
@@ -362,7 +362,7 @@ fn process_docker_container(
         let provenance = source.mint(run.acquisition, Recovery::Allocated);
         let mut data = ForensicData::new(
             run.host,
-            Artifact::Linux(LinuxArtifacts::Other("container-config".to_string())),
+            Artifact::from(LinuxArtifacts::Other("container-config".to_string())),
             provenance,
         );
         data.set(ARTIFACT_PATH, path.as_str().to_string());
@@ -696,8 +696,8 @@ impl Default for ContainersParserFactory {
                 env!("CARGO_PKG_VERSION"),
             )
             .with_artifacts(vec![
-                Artifact::Linux(LinuxArtifacts::Log("containers".to_string())),
-                Artifact::Linux(LinuxArtifacts::Other("container-config".to_string())),
+                Artifact::from(LinuxArtifacts::Log("containers".to_string())),
+                Artifact::from(LinuxArtifacts::Other("container-config".to_string())),
             ])
             .with_requirements(requirements),
         }
@@ -1027,8 +1027,8 @@ mod factory_tests {
             .expect("one docker log event");
         assert_eq!(field(docker_line, field::MESSAGE), Some("hello world\n"));
         assert_eq!(docker_line.field_as_u64(field::FRAGMENT_COUNT), Some(3));
-        assert_eq!(docker_line.field_as_u64(field::REASSEMBLED), Some(1));
-        assert_eq!(docker_line.field_as_u64(field::TRUNCATED), Some(0));
+        assert_eq!(docker_line.field_as_bool(field::REASSEMBLED), Some(true));
+        assert_eq!(docker_line.field_as_bool(field::TRUNCATED), Some(false));
         assert_eq!(field(docker_line, field::CONTAINER_ID), Some("abc123"));
         assert_eq!(
             field(docker_line, field::CONTAINER_ID_SOURCE),
@@ -1046,7 +1046,7 @@ mod factory_tests {
             .filter_map(|i| i.as_ref().ok())
             .find(|d| {
                 d.artifact()
-                    == &Artifact::Linux(LinuxArtifacts::Other("container-config".to_string()))
+                    == &Artifact::from(LinuxArtifacts::Other("container-config".to_string()))
             })
             .expect("one docker context record");
         assert_eq!(field(context, field::CONTAINER_ID), Some("abc123"));
@@ -1079,7 +1079,7 @@ mod factory_tests {
         let line = cri_lines[0];
         assert_eq!(field(line, field::MESSAGE), Some("partial-line"));
         assert_eq!(line.field_as_u64(field::FRAGMENT_COUNT), Some(2));
-        assert_eq!(line.field_as_u64(field::REASSEMBLED), Some(1));
+        assert_eq!(line.field_as_bool(field::REASSEMBLED), Some(true));
         assert_eq!(field(line, field::NAMESPACE), Some("default"));
         assert_eq!(field(line, field::NAMESPACE_SOURCE), Some("path"));
         assert_eq!(field(line, field::POD_UID), Some("uid1"));

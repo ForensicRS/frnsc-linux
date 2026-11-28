@@ -1,7 +1,7 @@
 //! Cron, at, anacron and systemd-timer job scheduling, and [`ScheduleParserFactory`], the
 //! [`ArtifactParserFactory`] that resolves `LinuxCronTabs`/`LinuxAtJobs`/`LinuxScheduleFiles`/
 //! `AnacronFiles`/`LinuxSystemdTimers`/`CronAtAllowDenyFiles` through the run's artifact catalog
-//! (no hardcoded paths) and emits `Artifact::Linux(LinuxArtifacts::Cron(_))` records.
+//! (no hardcoded paths) and emits `Artifact::from(LinuxArtifacts::Cron(_))` records.
 //!
 //! # Definition routing, not requested-definition routing
 //!
@@ -176,7 +176,7 @@ fn new_record(
     let provenance = source.mint(acquisition, Recovery::Allocated);
     ForensicData::new(
         host,
-        Artifact::Linux(LinuxArtifacts::Cron(cron_artifact_kind(kind).to_string())),
+        Artifact::from(LinuxArtifacts::Cron(cron_artifact_kind(kind).to_string())),
         provenance,
     )
 }
@@ -488,11 +488,11 @@ impl Default for ScheduleParserFactory {
                 env!("CARGO_PKG_VERSION"),
             )
             .with_artifacts(vec![
-                Artifact::Linux(LinuxArtifacts::Cron("crontab".to_string())),
-                Artifact::Linux(LinuxArtifacts::Cron("at".to_string())),
-                Artifact::Linux(LinuxArtifacts::Cron("anacron".to_string())),
-                Artifact::Linux(LinuxArtifacts::Cron("systemd_timer".to_string())),
-                Artifact::Linux(LinuxArtifacts::Cron("allow_deny".to_string())),
+                Artifact::from(LinuxArtifacts::Cron("crontab".to_string())),
+                Artifact::from(LinuxArtifacts::Cron("at".to_string())),
+                Artifact::from(LinuxArtifacts::Cron("anacron".to_string())),
+                Artifact::from(LinuxArtifacts::Cron("systemd_timer".to_string())),
+                Artifact::from(LinuxArtifacts::Cron("allow_deny".to_string())),
             ])
             .with_requirements(requirements),
         }
@@ -893,12 +893,12 @@ mod factory_tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].field_as_u64(field::IS_REBOOT), Some(1)); // bool fields are U64(0|1)
+        assert_eq!(records[0].field_as_bool(field::IS_REBOOT), Some(true));
         assert_eq!(field(records[0], USER_NAME), Some("root"));
         assert_eq!(field(records[0], field::LOCATION), Some("system"));
         assert_eq!(
             records[0].artifact(),
-            &Artifact::Linux(LinuxArtifacts::Cron("crontab".to_string()))
+            &Artifact::from(LinuxArtifacts::Cron("crontab".to_string()))
         );
     }
 

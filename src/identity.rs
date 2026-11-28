@@ -2,7 +2,7 @@
 //! [`ArtifactParserFactory`] that resolves `LinuxReleaseInfo`/`LinuxDistributionRelease`/
 //! `LinuxHostnameFile`/`LinuxTimezoneFile`/`LinuxFstab`/`LinuxSystemdOSRelease` (plus
 //! `LinuxLocalTime`, see below) through the run's artifact catalog (no hardcoded paths) and
-//! emits `Artifact::Linux(LinuxArtifacts::Other(_))` records.
+//! emits `Artifact::from(LinuxArtifacts::Other(_))` records.
 //!
 //! # `LinuxReleaseInfo` is a router, not a fourth file format
 //!
@@ -113,7 +113,7 @@ fn new_record(
     let provenance = source.mint(acquisition, Recovery::Allocated);
     ForensicData::new(
         host,
-        Artifact::Linux(LinuxArtifacts::Other(kind_label(kind).to_string())),
+        Artifact::from(LinuxArtifacts::Other(kind_label(kind).to_string())),
         provenance,
     )
 }
@@ -371,11 +371,11 @@ impl Default for IdentityParserFactory {
                 env!("CARGO_PKG_VERSION"),
             )
             .with_artifacts(vec![
-                Artifact::Linux(LinuxArtifacts::Other("os_release".to_string())),
-                Artifact::Linux(LinuxArtifacts::Other("distribution_release".to_string())),
-                Artifact::Linux(LinuxArtifacts::Other("hostname".to_string())),
-                Artifact::Linux(LinuxArtifacts::Other("timezone".to_string())),
-                Artifact::Linux(LinuxArtifacts::Other("fstab".to_string())),
+                Artifact::from(LinuxArtifacts::Other("os_release".to_string())),
+                Artifact::from(LinuxArtifacts::Other("distribution_release".to_string())),
+                Artifact::from(LinuxArtifacts::Other("hostname".to_string())),
+                Artifact::from(LinuxArtifacts::Other("timezone".to_string())),
+                Artifact::from(LinuxArtifacts::Other("fstab".to_string())),
             ])
             .with_requirements(requirements),
         }

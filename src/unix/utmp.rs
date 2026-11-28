@@ -1,7 +1,7 @@
 //! Byte-level layout for `utmp`/`wtmp`/`btmp`/`lastlog` fixed-size login records, and
 //! [`UtmpParserFactory`], the [`ArtifactParserFactory`] that resolves
 //! `LinuxUtmpFiles`/`LinuxWtmp`/`LinuxLastlogFile`/`UnixUtmpFile` through the run's artifact
-//! catalog (no hardcoded paths) and emits `Artifact::Linux(LinuxArtifacts::Utmp)` records.
+//! catalog (no hardcoded paths) and emits `Artifact::from(LinuxArtifacts::Utmp)` records.
 //!
 //! # Layout
 //!
@@ -470,7 +470,7 @@ impl Default for UtmpParserFactory {
                  LinuxUtmpFiles, LinuxWtmp, UnixUtmpFile and LinuxLastlogFile",
                 env!("CARGO_PKG_VERSION"),
             )
-            .with_artifacts(vec![Artifact::Linux(LinuxArtifacts::Utmp)])
+            .with_artifacts(vec![Artifact::from(LinuxArtifacts::Utmp)])
             .with_requirements(requirements),
         }
     }
@@ -738,7 +738,7 @@ fn utmp_to_forensic_data(
     record: &UtmpRecord,
 ) -> ForensicData {
     let provenance = source.mint(acquisition, Recovery::Allocated);
-    let mut data = ForensicData::new(host, Artifact::Linux(LinuxArtifacts::Utmp), provenance);
+    let mut data = ForensicData::new(host, Artifact::from(LinuxArtifacts::Utmp), provenance);
     data.set(ARTIFACT_PATH, path.as_str().to_string());
     data.set(ARTIFACT_DEFINITION, definition);
     data.set(
@@ -781,7 +781,7 @@ fn lastlog_to_forensic_data(
     record: &LastlogRecord,
 ) -> ForensicData {
     let provenance = source.mint(acquisition, Recovery::Allocated);
-    let mut data = ForensicData::new(host, Artifact::Linux(LinuxArtifacts::Utmp), provenance);
+    let mut data = ForensicData::new(host, Artifact::from(LinuxArtifacts::Utmp), provenance);
     data.set(ARTIFACT_PATH, path.as_str().to_string());
     data.set(ARTIFACT_DEFINITION, definition);
     data.set(field::RECORD_TYPE, "lastlog");
@@ -1167,7 +1167,7 @@ mod factory_tests {
         assert!(!parser.descriptor().artifacts.is_empty());
         assert!(parser
             .descriptor()
-            .handles(&Artifact::Linux(LinuxArtifacts::Utmp)));
+            .handles(&Artifact::from(LinuxArtifacts::Utmp)));
     }
 
     #[test]
@@ -1204,7 +1204,7 @@ mod factory_tests {
         let records: Vec<&ForensicData> = items.iter().filter_map(|i| i.as_ref().ok()).collect();
         assert_eq!(records.len(), 1);
         let record = records[0];
-        assert_eq!(record.artifact(), &Artifact::Linux(LinuxArtifacts::Utmp));
+        assert_eq!(record.artifact(), &Artifact::from(LinuxArtifacts::Utmp));
         assert_eq!(field(record, ARTIFACT_PATH), Some("var/log/wtmp"));
         assert_eq!(field(record, USER_NAME), Some("alice"));
         assert_eq!(field(record, SOURCE_ADDRESS), Some("10.0.0.7"));

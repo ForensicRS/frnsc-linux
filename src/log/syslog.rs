@@ -1,7 +1,7 @@
 //! BSD syslog (RFC3164) and structured syslog (RFC5424) parsing, and [`SyslogParserFactory`],
 //! the [`ArtifactParserFactory`] that resolves `LinuxAuthLogs`/`LinuxSysLogFiles`/
 //! `LinuxMessagesLogFiles`/`LinuxKernelLogFiles`/`LinuxDaemonLogFiles`/`LinuxCronLogs` through the
-//! run's artifact catalog (no hardcoded paths) and emits `Artifact::Linux(LinuxArtifacts::Log(..))`
+//! run's artifact catalog (no hardcoded paths) and emits `Artifact::from(LinuxArtifacts::Log(..))`
 //! records, one per line, on top of the shared [`super::text`] scaffold.
 //!
 //! # Formats
@@ -575,7 +575,7 @@ impl Default for SyslogParserFactory {
             .with_artifacts(
                 DEFINITIONS
                     .iter()
-                    .map(|d| Artifact::Linux(LinuxArtifacts::Log(log_kind(d).to_string())))
+                    .map(|d| Artifact::from(LinuxArtifacts::Log(log_kind(d).to_string())))
                     .collect::<Vec<_>>(),
             )
             .with_requirements(requirements),
@@ -780,7 +780,7 @@ fn syslog_to_forensic_data(
     let provenance = source.mint(acquisition, Recovery::Allocated);
     let mut data = ForensicData::new(
         host,
-        Artifact::Linux(LinuxArtifacts::Log(log_kind(definition).to_string())),
+        Artifact::from(LinuxArtifacts::Log(log_kind(definition).to_string())),
         provenance,
     );
     data.set(ARTIFACT_PATH, path.as_str().to_string());
@@ -1101,8 +1101,9 @@ mod factory_tests {
         );
         assert_eq!(records.len(), 1);
         let record = records[0];
-        assert!(
-            matches!(record.artifact(), Artifact::Linux(LinuxArtifacts::Log(k)) if k == "auth")
+        assert_eq!(
+            record.artifact(),
+            &Artifact::from(LinuxArtifacts::Log("auth".to_string()))
         );
         assert_eq!(field(record, ARTIFACT_DEFINITION), Some(AUTH_DEF));
         assert_eq!(field(record, HOST_HOSTNAME), Some("web02"));

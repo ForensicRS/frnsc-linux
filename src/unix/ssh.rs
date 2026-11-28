@@ -1,7 +1,7 @@
 //! `authorized_keys`, `known_hosts` and host public key files, and [`SshParserFactory`], the
 //! [`ArtifactParserFactory`] that resolves `SSHAuthorizedKeysFiles`/`SSHKnownHostsFiles`/
 //! `SSHHostPubKeys` through the run's artifact catalog (no hardcoded paths) and emits
-//! `Artifact::Linux(LinuxArtifacts::Ssh)` records.
+//! `Artifact::from(LinuxArtifacts::Ssh)` records.
 //!
 //! # Per-user identity without a per-user catalog binding
 //!
@@ -245,7 +245,7 @@ fn authorized_key_record(
         })?;
 
     let provenance = source.mint(acquisition, Recovery::Allocated);
-    let mut data = ForensicData::new(host, Artifact::Linux(LinuxArtifacts::Ssh), provenance);
+    let mut data = ForensicData::new(host, Artifact::from(LinuxArtifacts::Ssh), provenance);
     data.set(ARTIFACT_PATH, path.as_str().to_string());
     data.set(ARTIFACT_DEFINITION, "SSHAuthorizedKeysFiles");
     data.set(field::RECORD_KIND, "authorized_key");
@@ -333,7 +333,7 @@ fn known_hosts_record(
     let hashed = host_field.starts_with("|1|");
 
     let provenance = source.mint(acquisition, Recovery::Allocated);
-    let mut data = ForensicData::new(host, Artifact::Linux(LinuxArtifacts::Ssh), provenance);
+    let mut data = ForensicData::new(host, Artifact::from(LinuxArtifacts::Ssh), provenance);
     data.set(ARTIFACT_PATH, path.as_str().to_string());
     data.set(ARTIFACT_DEFINITION, "SSHKnownHostsFiles");
     data.set(field::RECORD_KIND, "known_host");
@@ -379,7 +379,7 @@ fn host_pub_key_record(
     })?;
 
     let provenance = source.mint(acquisition, Recovery::Allocated);
-    let mut data = ForensicData::new(host, Artifact::Linux(LinuxArtifacts::Ssh), provenance);
+    let mut data = ForensicData::new(host, Artifact::from(LinuxArtifacts::Ssh), provenance);
     data.set(ARTIFACT_PATH, path.as_str().to_string());
     data.set(ARTIFACT_DEFINITION, "SSHHostPubKeys");
     data.set(field::RECORD_KIND, "host_pub_key");
@@ -413,7 +413,7 @@ impl Default for SshParserFactory {
                  re-deriving it.",
                 env!("CARGO_PKG_VERSION"),
             )
-            .with_artifacts(vec![Artifact::Linux(LinuxArtifacts::Ssh)])
+            .with_artifacts(vec![Artifact::from(LinuxArtifacts::Ssh)])
             .with_requirements(requirements),
         }
     }
@@ -795,7 +795,7 @@ mod factory_tests {
         assert_eq!(records.len(), 1);
         assert_eq!(field(records[0], USER_NAME), Some("root"));
         assert_eq!(field(records[0], field::OPTION_COMMAND), Some("/bin/false"));
-        assert_eq!(records[0].field_as_u64(field::OPTION_NO_PTY), Some(1)); // bool fields are U64(0|1)
+        assert_eq!(records[0].field_as_bool(field::OPTION_NO_PTY), Some(true));
     }
 
     #[test]
@@ -823,7 +823,7 @@ mod factory_tests {
         let items = run(&sources(vfs));
         let records: Vec<&ForensicData> = items.iter().filter_map(|i| i.as_ref().ok()).collect();
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].field_as_u64(field::HOST_HASHED), Some(0)); // bool fields are U64(0|1)
+        assert_eq!(records[0].field_as_bool(field::HOST_HASHED), Some(false));
     }
 
     #[test]

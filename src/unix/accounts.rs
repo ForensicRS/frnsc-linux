@@ -2,7 +2,7 @@
 //! [`AccountsParserFactory`], the [`ArtifactParserFactory`] that resolves
 //! `UnixPasswdFile`/`UnixShadowFile`/`UnixGroupsFile`/`UnixSudoersConfigurationFile`/
 //! `LinuxPasswdFile` through the run's artifact catalog (no hardcoded paths) and emits
-//! `Artifact::Linux(LinuxArtifacts::Accounts)` records.
+//! `Artifact::from(LinuxArtifacts::Accounts)` records.
 //!
 //! # Never emitting a password hash
 //!
@@ -178,7 +178,7 @@ fn passwd_record(
     })?;
 
     let provenance = source.mint(acquisition, Recovery::Allocated);
-    let mut data = ForensicData::new(host, Artifact::Linux(LinuxArtifacts::Accounts), provenance);
+    let mut data = ForensicData::new(host, Artifact::from(LinuxArtifacts::Accounts), provenance);
     data.set(ARTIFACT_PATH, path.as_str().to_string());
     data.set(ARTIFACT_DEFINITION, definition);
     data.set(field::RECORD_KIND, "passwd");
@@ -228,7 +228,7 @@ fn shadow_record(
     };
 
     let provenance = source.mint(acquisition, Recovery::Allocated);
-    let mut data = ForensicData::new(host, Artifact::Linux(LinuxArtifacts::Accounts), provenance);
+    let mut data = ForensicData::new(host, Artifact::from(LinuxArtifacts::Accounts), provenance);
     data.set(ARTIFACT_PATH, path.as_str().to_string());
     data.set(ARTIFACT_DEFINITION, definition);
     data.set(field::RECORD_KIND, "shadow");
@@ -296,7 +296,7 @@ fn group_record(
     })?;
 
     let provenance = source.mint(acquisition, Recovery::Allocated);
-    let mut data = ForensicData::new(host, Artifact::Linux(LinuxArtifacts::Accounts), provenance);
+    let mut data = ForensicData::new(host, Artifact::from(LinuxArtifacts::Accounts), provenance);
     data.set(ARTIFACT_PATH, path.as_str().to_string());
     data.set(ARTIFACT_DEFINITION, definition);
     data.set(field::RECORD_KIND, "group");
@@ -362,7 +362,7 @@ fn sudoers_records(
         let provenance = source.mint(acquisition, Recovery::Allocated);
         if let Some((kind, target)) = sudoers_include(trimmed) {
             let mut data =
-                ForensicData::new(host, Artifact::Linux(LinuxArtifacts::Accounts), provenance);
+                ForensicData::new(host, Artifact::from(LinuxArtifacts::Accounts), provenance);
             data.set(ARTIFACT_PATH, path.as_str().to_string());
             data.set(ARTIFACT_DEFINITION, definition);
             data.set(field::RECORD_KIND, "sudoers_include");
@@ -377,7 +377,7 @@ fn sudoers_records(
         }
         let first_token = trimmed.split_whitespace().next().unwrap_or("");
         let mut data =
-            ForensicData::new(host, Artifact::Linux(LinuxArtifacts::Accounts), provenance);
+            ForensicData::new(host, Artifact::from(LinuxArtifacts::Accounts), provenance);
         data.set(ARTIFACT_PATH, path.as_str().to_string());
         data.set(ARTIFACT_DEFINITION, definition);
         data.set(field::RECORD_KIND, "sudoers_directive");
@@ -420,7 +420,7 @@ impl Default for AccountsParserFactory {
                  LinuxPasswdFile. Never emits a password hash value.",
                 env!("CARGO_PKG_VERSION"),
             )
-            .with_artifacts(vec![Artifact::Linux(LinuxArtifacts::Accounts)])
+            .with_artifacts(vec![Artifact::from(LinuxArtifacts::Accounts)])
             .with_requirements(requirements),
         }
     }

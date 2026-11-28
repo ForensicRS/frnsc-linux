@@ -3,7 +3,7 @@
 //! [`ArtifactParserFactory`] that resolves `BashShellHistoryFile`/`ZShellHistoryFile`/
 //! `FishShellHistoryFile`/`BourneShellHistoryFile`/`RootUserShellHistory`/`ShellHistoryFile`/
 //! `PythonHistoryFile`/`MySQLHistoryFile`/`LessHistoryFile` through the run's artifact catalog (no
-//! hardcoded paths) and emits `Artifact::Linux(LinuxArtifacts::ShellHistory(..))` records, on top
+//! hardcoded paths) and emits `Artifact::from(LinuxArtifacts::ShellHistory(..))` records, on top
 //! of the shared [`crate::log::text`] scaffold.
 //!
 //! # Formats
@@ -331,7 +331,7 @@ fn entry_to_forensic_data(
     let provenance = source.mint(acquisition, Recovery::Allocated);
     let mut data = ForensicData::new(
         host,
-        Artifact::Linux(LinuxArtifacts::ShellHistory(kind.to_string())),
+        Artifact::from(LinuxArtifacts::ShellHistory(kind.to_string())),
         provenance,
     );
     data.set(ARTIFACT_PATH, path.as_str().to_string());
@@ -376,7 +376,7 @@ impl Default for ShellHistoryParserFactory {
             .with_artifacts(
                 KINDS
                     .iter()
-                    .map(|k| Artifact::Linux(LinuxArtifacts::ShellHistory(k.to_string())))
+                    .map(|k| Artifact::from(LinuxArtifacts::ShellHistory(k.to_string())))
                     .collect::<Vec<_>>(),
             )
             .with_requirements(requirements),
@@ -781,8 +781,9 @@ mod factory_tests {
         assert!(items.iter().all(|i| i.is_ok()));
         let records: Vec<&ForensicData> = items.iter().filter_map(|i| i.as_ref().ok()).collect();
         assert_eq!(records.len(), 2);
-        assert!(
-            matches!(records[0].artifact(), Artifact::Linux(LinuxArtifacts::ShellHistory(k)) if k == "bash")
+        assert_eq!(
+            records[0].artifact(),
+            &Artifact::from(LinuxArtifacts::ShellHistory("bash".to_string()))
         );
         assert_eq!(records[0].field_as_str(USER_NAME), Some("alice"));
         assert_eq!(
@@ -800,8 +801,9 @@ mod factory_tests {
         let items = run(&sources(vfs, true));
         let records: Vec<&ForensicData> = items.iter().filter_map(|i| i.as_ref().ok()).collect();
         assert_eq!(records.len(), 1);
-        assert!(
-            matches!(records[0].artifact(), Artifact::Linux(LinuxArtifacts::ShellHistory(k)) if k == "fish")
+        assert_eq!(
+            records[0].artifact(),
+            &Artifact::from(LinuxArtifacts::ShellHistory("fish".to_string()))
         );
         assert_eq!(records[0].field_as_str(USER_NAME), Some("root"));
         assert!(records[0].field_as_date(TIMESTAMP).is_some());

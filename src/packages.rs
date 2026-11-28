@@ -1,7 +1,7 @@
 //! Package-manager timeline and repository-configuration parsing, and [`PackagesParserFactory`],
 //! the [`ArtifactParserFactory`] that resolves `DebianPackagesLogFiles`/`DebianPackagesStatus`/
 //! `AptitudeLogFiles`/`APTSources`/`YumSources` through the run's artifact catalog (no hardcoded
-//! paths) and emits `Artifact::Linux(LinuxArtifacts::Packages)` records, on top of the shared
+//! paths) and emits `Artifact::from(LinuxArtifacts::Packages)` records, on top of the shared
 //! [`crate::log::text`] scaffold.
 //!
 //! Five sources, five shapes — this module deliberately does not force them into one record
@@ -541,7 +541,7 @@ fn record_to_forensic_data(
     record: &PackageRecord,
 ) -> ForensicData {
     let provenance = source.mint(acquisition, Recovery::Allocated);
-    let mut data = ForensicData::new(host, Artifact::Linux(LinuxArtifacts::Packages), provenance);
+    let mut data = ForensicData::new(host, Artifact::from(LinuxArtifacts::Packages), provenance);
     data.set(ARTIFACT_PATH, path.as_str().to_string());
     data.set(ARTIFACT_DEFINITION, definition);
     data.set(field::SOURCE_FORMAT, format.as_str());
@@ -594,7 +594,7 @@ impl Default for PackagesParserFactory {
                  repository entry, wherever the artifact catalog resolves them",
                 env!("CARGO_PKG_VERSION"),
             )
-            .with_artifacts(vec![Artifact::Linux(LinuxArtifacts::Packages)])
+            .with_artifacts(vec![Artifact::from(LinuxArtifacts::Packages)])
             .with_requirements(requirements),
         }
     }
@@ -986,10 +986,7 @@ mod factory_tests {
         let records: Vec<&ForensicData> = items.iter().filter_map(|i| i.as_ref().ok()).collect();
         assert_eq!(records.len(), 1);
         let record = records[0];
-        assert_eq!(
-            record.artifact(),
-            &Artifact::Linux(LinuxArtifacts::Packages)
-        );
+        assert_eq!(record.artifact(), &Artifact::from(LinuxArtifacts::Packages));
         assert_eq!(record.field_as_str(PACKAGE_NAME), Some("curl"));
         assert_eq!(record.field_as_str(PACKAGE_ARCHITECTURE), Some("amd64"));
         assert_eq!(

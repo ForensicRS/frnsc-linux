@@ -24,6 +24,10 @@ impl JournalFormatFactory {
 }
 
 impl FormatFactory for JournalFormatFactory {
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+
     fn name(&self) -> &'static str {
         "frnsc-linux-journal"
     }
@@ -92,7 +96,7 @@ mod tests {
         locator: &'a EvidenceLocator,
         limits: &'a Limits,
         spill: &'a MemorySpillStore,
-        cancellation: &'a forensic_rs::bridge::CancellationToken,
+        cancellation: &'a forensic_rs::core::cancel::CancellationToken,
     ) -> MountContext<'a> {
         MountContext::new(fs, locator, limits, 0, spill, None, cancellation)
     }
@@ -107,7 +111,7 @@ mod tests {
         let locator = EvidenceLocator::root();
         let limits = Limits::default();
         let spill = MemorySpillStore::default();
-        let cancellation = forensic_rs::bridge::CancellationToken::default();
+        let cancellation = forensic_rs::core::cancel::CancellationToken::default();
         let mount_ctx = ctx(&fs, &locator, &limits, &spill, &cancellation);
 
         let factory = JournalFormatFactory::new();
@@ -126,7 +130,7 @@ mod tests {
         let locator = EvidenceLocator::root();
         let limits = Limits::default();
         let spill = MemorySpillStore::default();
-        let cancellation = forensic_rs::bridge::CancellationToken::default();
+        let cancellation = forensic_rs::core::cancel::CancellationToken::default();
         let mount_ctx = ctx(&fs, &locator, &limits, &spill, &cancellation);
 
         let factory = JournalFormatFactory::new();
@@ -142,7 +146,7 @@ mod tests {
         let locator = EvidenceLocator::root();
         let limits = Limits::default();
         let spill = MemorySpillStore::default();
-        let cancellation = forensic_rs::bridge::CancellationToken::default();
+        let cancellation = forensic_rs::core::cancel::CancellationToken::default();
         let mount_ctx = ctx(&fs, &locator, &limits, &spill, &cancellation);
 
         let factory = JournalFormatFactory::new();

@@ -2,7 +2,7 @@
 //! `LinuxSystemdJournalLogs` through the run's artifact catalog (no hardcoded paths — a real
 //! persistent journal is a *directory* of files: the current `system.journal`, rotated
 //! `system@<seqnum>-<realtime>-<boot>.journal~`, and one `user-<uid>.journal` per user, all
-//! resolved independently) and emits `Artifact::Linux(LinuxArtifacts::Journal)` records.
+//! resolved independently) and emits `Artifact::from(LinuxArtifacts::Journal)` records.
 //!
 //! Structurally this mirrors `crate::unix::utmp::UtmpParserFactory` (eager catalog resolution in
 //! [`ArtifactParserFactory::open`], one [`SourceHandle`] per real file, `head` errors emitted
@@ -104,7 +104,7 @@ fn entry_to_forensic_data(
         Recovery::Allocated
     };
     let provenance = source.mint(acquisition, recovery);
-    let mut data = ForensicData::new(host, Artifact::Linux(LinuxArtifacts::Journal), provenance);
+    let mut data = ForensicData::new(host, Artifact::from(LinuxArtifacts::Journal), provenance);
     data.set(ARTIFACT_PATH, path.as_str().to_string());
     data.set(ARTIFACT_DEFINITION, definition);
     data.set(field::SEQNUM, entry.seqnum);
@@ -216,7 +216,7 @@ impl Default for JournalParserFactory {
                  LinuxSystemdJournalLogs, with file-level integrity findings surfaced as errors",
                 env!("CARGO_PKG_VERSION"),
             )
-            .with_artifacts(vec![Artifact::Linux(LinuxArtifacts::Journal)])
+            .with_artifacts(vec![Artifact::from(LinuxArtifacts::Journal)])
             .with_requirements(requirements),
         }
     }

@@ -1,6 +1,6 @@
 //! Linux `auditd` log parsing (`/var/log/audit/audit.log`), and [`AuditParserFactory`], the
 //! [`ArtifactParserFactory`] that resolves `LinuxAuditLogs` through the run's artifact catalog (no
-//! hardcoded paths) and emits `Artifact::Linux(LinuxArtifacts::Audit)` records — one per logical
+//! hardcoded paths) and emits `Artifact::from(LinuxArtifacts::Audit)` records — one per logical
 //! event, on top of the shared [`super::text`] scaffold.
 //!
 //! # Format
@@ -222,7 +222,7 @@ fn event_to_forensic_data(
     raw_lines: &[String],
 ) -> ForensicData {
     let provenance = source.mint(acquisition, Recovery::Allocated);
-    let mut data = ForensicData::new(host, Artifact::Linux(LinuxArtifacts::Audit), provenance);
+    let mut data = ForensicData::new(host, Artifact::from(LinuxArtifacts::Audit), provenance);
     data.set(ARTIFACT_PATH, path.as_str().to_string());
     data.set(ARTIFACT_DEFINITION, DEFINITIONS[0]);
     data.set(field::SERIAL, event.serial);
@@ -311,7 +311,7 @@ impl Default for AuditParserFactory {
                  grouped together), wherever the artifact catalog resolves LinuxAuditLogs",
                 env!("CARGO_PKG_VERSION"),
             )
-            .with_artifacts(vec![Artifact::Linux(LinuxArtifacts::Audit)])
+            .with_artifacts(vec![Artifact::from(LinuxArtifacts::Audit)])
             .with_requirements(requirements),
         }
     }
