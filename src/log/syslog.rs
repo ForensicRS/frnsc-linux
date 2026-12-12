@@ -20,6 +20,12 @@
 //! STRUCTURED-DATA is `-` or one or more bracketed `[SD-ID key="value" ...]` elements
 //! concatenated with no space between them; values may contain further `[`/`]` only inside
 //! quotes, which this module's bracket walk respects.
+//!
+//! **RFC3339** (`YYYY-MM-DDTHH:MM:SS[.frac]±HH:MM HOSTNAME TAG[PID]: MSG`) is the BSD layout with
+//! a full RFC 3339 timestamp instead of `Mmm dd hh:mm:ss`: rsyslog's `RSYSLOG_FileFormat`, which
+//! Ubuntu writes to `/var/log/auth.log`, `syslog` and the rest since 23.10 (and any host
+//! configured with that template). Its timestamp has a year and an offset, so no year is
+//! derived. A line starting with a digit is read this way; RFC3164's starts with a month name.
 
 use forensic_rs::prelude::*;
 
@@ -59,6 +65,8 @@ fn log_kind(definition: &str) -> &'static str {
 pub enum SyslogFormat {
     Rfc3164,
     Rfc5424,
+    /// The RFC3164 layout with an RFC 3339 timestamp (rsyslog's `RSYSLOG_FileFormat`).
+    Rfc3339,
 }
 
 impl SyslogFormat {
@@ -66,6 +74,7 @@ impl SyslogFormat {
         match self {
             SyslogFormat::Rfc3164 => "rfc3164",
             SyslogFormat::Rfc5424 => "rfc5424",
+            SyslogFormat::Rfc3339 => "rfc3339",
         }
     }
 }
@@ -89,7 +98,8 @@ pub struct ParsedSyslogLine {
     /// `None` for nil (`-`) or RFC3164 (which has no structured data at all).
     pub structured_data: Option<String>,
     pub message: String,
-    /// Fully resolved for RFC5424 (the timestamp is self-contained). `None` for RFC3164 — see
+    /// Fully resolved for RFC5424 and RFC3339 (the timestamp is self-contained). `None` for
+    /// RFC3164 — see
     /// [`Self::rfc3164_month_day`].
     pub timestamp: Option<ForensicTimestamp>,
     /// `(month, day, hour, minute, second)`, present only for RFC3164, which carries no year.
@@ -396,6 +406,29 @@ fn parse_rfc3164(priority: Option<u16>, rest: &str) -> Result<ParsedSyslogLine, 
     })
 }
 
+/// The RFC3164 layout with an RFC 3339 timestamp: `TIMESTAMP HOSTNAME TAG[PID]: MSG`.
+fn parse_rfc3339(priority: Option<u16>, rest: &str) -> Result<ParsedSyslogLine, &'static str> {
+    let (timestamp_tok, after_ts) = take_token(rest).ok_or("missing RFC3339 timestamp")?;
+    let timestamp = parse_iso8601(timestamp_tok).ok_or("malformed RFC3339 timestamp")?;
+    let (hostname, after_host) = take_token(after_ts).ok_or("missing RFC3339 hostname")?;
+    if hostname.is_empty() {
+        return Err("empty RFC3339 hostname");
+    }
+    let (tag, pid, message) = split_tag(after_host);
+    Ok(ParsedSyslogLine {
+        format: SyslogFormat::Rfc3339,
+        priority,
+        hostname: Some(hostname.to_string()),
+        app_name: tag.map(str::to_string),
+        proc_id: pid.map(str::to_string),
+        msg_id: None,
+        structured_data: None,
+        message: message.to_string(),
+        timestamp: Some(timestamp),
+        rfc3164_month_day: None,
+    })
+}
+
 fn parse_rfc5424(priority: Option<u16>, rest: &str) -> Result<ParsedSyslogLine, &'static str> {
     let (timestamp_tok, rest) = take_token(rest).ok_or("missing RFC5424 timestamp")?;
     let (hostname_tok, rest) = take_token(rest).ok_or("missing RFC5424 hostname")?;
@@ -428,6 +461,9 @@ pub fn parse_line(text: &str) -> Result<ParsedSyslogLine, &'static str> {
     let (priority, rest) = parse_pri(text)?;
     match rest.strip_prefix("1 ") {
         Some(after_version) => parse_rfc5424(priority, after_version),
+        None if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) => {
+            parse_rfc3339(priority, rest)
+        }
         None => parse_rfc3164(priority, rest),
     }
 }
@@ -844,6 +880,67 @@ mod tests {
         assert_eq!(parsed.rfc3164_month_day, Some((1, 15, 8, 0, 12)));
     }
 
+    /// rsyslog's `RSYSLOG_FileFormat`, as Ubuntu 23.10 and later write `auth.log`.
+    #[test]
+    fn parses_the_bsd_layout_with_an_rfc3339_timestamp() {
+        let parsed = parse_line(
+            "2024-05-02T09:14:07.123456+02:00 web02 sshd[4242]: Accepted password for deploy \
+             from 198.51.100.4 port 50022 ssh2",
+        )
+        .unwrap();
+        assert_eq!(parsed.format, SyslogFormat::Rfc3339);
+        assert_eq!(parsed.priority, None);
+        assert_eq!(parsed.hostname.as_deref(), Some("web02"));
+        assert_eq!(parsed.app_name.as_deref(), Some("sshd"));
+        assert_eq!(parsed.proc_id.as_deref(), Some("4242"));
+        assert_eq!(
+            parsed.message,
+            "Accepted password for deploy from 198.51.100.4 port 50022 ssh2"
+        );
+        assert_eq!(parsed.rfc3164_month_day, None);
+        let ts = parsed.timestamp.expect("a full timestamp");
+        assert_eq!(
+            ts,
+            ForensicTimestamp::try_with_ymd_and_hms_nanos(
+                2024,
+                5,
+                2,
+                9,
+                14,
+                7,
+                123_456_000,
+                Some(120)
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn rfc3339_lines_take_a_pri_a_utc_z_and_a_tag_without_pid() {
+        let parsed = parse_line("<86>2025-01-31T23:59:59Z host1 CRON: (root) CMD (true)").unwrap();
+        assert_eq!(parsed.format, SyslogFormat::Rfc3339);
+        assert_eq!(parsed.priority, Some(86));
+        assert_eq!(parsed.app_name.as_deref(), Some("CRON"));
+        assert_eq!(parsed.proc_id, None);
+        assert_eq!(parsed.message, "(root) CMD (true)");
+        assert!(parsed.timestamp.is_some());
+    }
+
+    #[test]
+    fn a_bad_rfc3339_header_is_an_error_not_a_panic() {
+        for line in [
+            "2024-05-02T09:14:07+02:00",
+            "2024-05-02T09:14:07+02:00 ",
+            "2024-05-02T09:14:07+02:00  sshd[1]: x",
+            "2024-13-02T09:14:07+02:00 h sshd[1]: x",
+            "2024-05-02 09:14:07 h sshd[1]: x",
+            "2\u{00e9}24-05-02T09:14:07Z h x: y",
+            "9",
+        ] {
+            assert!(parse_line(line).is_err(), "{line:?}");
+        }
+    }
+
     #[test]
     fn parses_rfc3164_without_pri_or_pid() {
         // auth.log's own local convention: no <PRI>, and some tags (kernel, sudo) carry no pid.
@@ -1119,6 +1216,31 @@ mod factory_tests {
         assert!(field(record, "linux.syslog.raw")
             .unwrap()
             .contains("Accepted publickey"));
+    }
+
+    #[test]
+    fn an_rfc3339_auth_log_emits_records_with_their_own_timestamp() {
+        let bytes =
+            b"2024-05-02T09:14:07.123456+02:00 web02 sshd[4242]: Accepted password for deploy\n\
+2024-05-02T09:15:00.000001+02:00 web02 sudo:   deploy : TTY=pts/0 ; COMMAND=/bin/id\n";
+        let vfs = InMemoryVirtualFileSystem::new().with_file("var/log/auth.log", bytes.to_vec());
+        let items = run(&sources(vfs, true));
+        assert!(
+            items.iter().all(|i| i.is_ok()),
+            "unexpected errors: {:?}",
+            items
+                .iter()
+                .filter_map(|i| i.as_ref().err())
+                .collect::<Vec<_>>()
+        );
+        let records: Vec<&ForensicData> = items.iter().filter_map(|i| i.as_ref().ok()).collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(field(records[0], "linux.syslog.format"), Some("rfc3339"));
+        assert_eq!(field(records[0], PROCESS_NAME), Some("sshd"));
+        assert!(records[0].field_as_date(TIMESTAMP).is_some());
+        // The year is the line's own, not derived from the file.
+        assert!(field(records[0], "linux.syslog.year_source").is_none());
+        assert_eq!(field(records[1], PROCESS_NAME), Some("sudo"));
     }
 
     #[test]
