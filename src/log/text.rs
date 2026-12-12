@@ -12,6 +12,9 @@
 //!   distinct from the one-`Err`-per-bad-line the caller already emits, so an analyst sees "this
 //!   whole file looks like the wrong format" instead of wading through hundreds of identical line
 //!   errors to notice the pattern themselves.
+//! * [`read_text_file`] — a log file's bytes as the line parsers read them: decompressed when
+//!   it is gzip (logrotate's `compress`: `auth.log.2.gz`), recognised by its magic bytes, never
+//!   by its name, with the decompressed size capped.
 //! * [`hex_encode`] / [`hex_decode`] — shared by [`super::audit`]'s `a0`/`a1`/`proctitle` decoding
 //!   today; crate-local, not an upstream `forensic-rs` API.
 //!
@@ -92,6 +95,102 @@ pub fn systematic_parse_failure(
         )
         .with_path(path),
     )
+}
+
+/// The most a compressed log is decompressed to. A rotated log is tens of MB; a gzip bomb would be
+/// far more. What lies past this is not read, and [`TextFile::warning`] says so.
+pub const MAX_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The magic number every gzip member starts with (RFC 1952).
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+
+/// A log file's bytes as its parser reads them. See [`read_text_file`].
+#[derive(Debug)]
+pub struct TextFile {
+    /// The file's bytes, decompressed when [`Self::compression`] says so.
+    pub bytes: Vec<u8>,
+    /// `Some("gzip")` when the file was gzip and [`Self::bytes`] is what it decompressed to.
+    pub compression: Option<&'static str>,
+    /// Set when only part of the file could be read: the compressed stream was corrupt or cut
+    /// short, or it decompressed past [`MAX_DECOMPRESSED_BYTES`]. [`Self::bytes`] holds what was
+    /// read before that, and the caller emits this after its lines.
+    pub warning: Option<ForensicError>,
+}
+
+/// Reads `path` whole. A file that starts with the gzip magic is decompressed (every member, as
+/// `zcat` does), up to [`MAX_DECOMPRESSED_BYTES`]. Without the `gzip` feature such a file is an
+/// error rather than lines of compressed bytes. `parser` names the caller in I/O errors.
+pub fn read_text_file(fs: &dyn FileSystem, path: &FPath, parser: &str) -> ForensicResult<TextFile> {
+    use std::io::Read;
+    let mut file = fs
+        .open(path)
+        .map_err(|e| e.with_path(FPathBuf::from(path.as_str())))?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)
+        .map_err(|e| ForensicError::io_error_with_source(e, format!("{parser}: reading {path}")))?;
+    if !raw.starts_with(&GZIP_MAGIC) {
+        return Ok(TextFile {
+            bytes: raw,
+            compression: None,
+            warning: None,
+        });
+    }
+    gunzip(&raw, path)
+}
+
+#[cfg(feature = "gzip")]
+fn gunzip(raw: &[u8], path: &FPath) -> ForensicResult<TextFile> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let read = flate2::read::MultiGzDecoder::new(raw)
+        .take(MAX_DECOMPRESSED_BYTES + 1)
+        .read_to_end(&mut bytes);
+    // `read_to_end` keeps what it decoded before an error: the lines before a corrupt or
+    // truncated tail are still evidence.
+    let warning = match read {
+        Err(e) => Some(
+            ForensicError::invalid_format(
+                "gzip",
+                format!(
+                    "the compressed stream is corrupt or cut short after {} decompressed bytes \
+                     ({e}); the lines before that were read, nothing after",
+                    bytes.len()
+                ),
+            )
+            .with_path(path),
+        ),
+        Ok(_) if bytes.len() as u64 > MAX_DECOMPRESSED_BYTES => {
+            bytes.truncate(MAX_DECOMPRESSED_BYTES as usize);
+            // Drop the line cut in half by the cap.
+            let keep = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+            bytes.truncate(keep);
+            Some(
+                ForensicError::limit_exceeded(
+                    "decompressing a gzip log: only the lines before the limit were read",
+                    forensic_rs::core::limits::LimitExceeded::ExpandedBytes {
+                        would_total: MAX_DECOMPRESSED_BYTES + 1,
+                        max: MAX_DECOMPRESSED_BYTES,
+                    },
+                )
+                .with_path(path),
+            )
+        }
+        Ok(_) => None,
+    };
+    Ok(TextFile {
+        bytes,
+        compression: Some("gzip"),
+        warning,
+    })
+}
+
+#[cfg(not(feature = "gzip"))]
+fn gunzip(_raw: &[u8], path: &FPath) -> ForensicResult<TextFile> {
+    Err(ForensicError::unsupported(
+        "gzip",
+        "the file is gzip-compressed and this build has no `gzip` feature",
+    )
+    .with_path(path))
 }
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -222,5 +321,80 @@ mod tests {
         let path = FPathBuf::from("var/log/x.log");
         let err = systematic_parse_failure(path.as_path(), "test", 10, 5).unwrap();
         assert!(err.to_string().contains("5 of 10"));
+    }
+}
+
+#[cfg(all(test, feature = "gzip"))]
+mod gzip_tests {
+    use std::io::Write;
+
+    use forensic_rs::prelude::testing::InMemoryVirtualFileSystem;
+
+    use super::*;
+
+    pub(crate) fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn read(name: &str, bytes: Vec<u8>) -> ForensicResult<TextFile> {
+        let fs = InMemoryVirtualFileSystem::new().with_file(name, bytes);
+        read_text_file(&fs, FPath::new(name), "test")
+    }
+
+    #[test]
+    fn a_plain_file_is_returned_as_it_is() {
+        let file = read("auth.log", b"a\nb\n".to_vec()).unwrap();
+        assert_eq!(file.bytes, b"a\nb\n");
+        assert_eq!(file.compression, None);
+        assert!(file.warning.is_none());
+    }
+
+    #[test]
+    fn a_gzip_file_is_decompressed_whatever_its_name() {
+        for name in ["auth.log.2.gz", "auth.log.2"] {
+            let file = read(name, gzip(b"line one\nline two\n")).unwrap();
+            assert_eq!(file.bytes, b"line one\nline two\n", "{name}");
+            assert_eq!(file.compression, Some("gzip"));
+            assert!(file.warning.is_none());
+        }
+    }
+
+    #[test]
+    fn a_name_ending_in_gz_is_not_enough() {
+        let file = read("notes.gz", b"plain text\n".to_vec()).unwrap();
+        assert_eq!(file.compression, None);
+        assert_eq!(file.bytes, b"plain text\n");
+    }
+
+    #[test]
+    fn every_member_of_a_concatenated_gzip_is_read() {
+        let mut bytes = gzip(b"first\n");
+        bytes.extend(gzip(b"second\n"));
+        let file = read("dpkg.log.2.gz", bytes).unwrap();
+        assert_eq!(file.bytes, b"first\nsecond\n");
+    }
+
+    #[test]
+    fn a_cut_stream_keeps_what_decoded_and_says_the_rest_was_not_read() {
+        let body: Vec<u8> = (0..20_000)
+            .flat_map(|i| format!("line {i} with some text to compress\n").into_bytes())
+            .collect();
+        let mut bytes = gzip(&body);
+        bytes.truncate(bytes.len() / 2);
+        let file = read("syslog.3.gz", bytes).unwrap();
+        assert_eq!(file.compression, Some("gzip"));
+        assert!(!file.bytes.is_empty());
+        assert!(body.starts_with(&file.bytes));
+        let warning = file.warning.expect("a cut stream is reported").to_string();
+        assert!(warning.contains("cut short"), "{warning}");
+    }
+
+    #[test]
+    fn garbage_after_the_magic_is_a_warning_not_a_panic() {
+        let file = read("x.gz", vec![0x1f, 0x8b, 0xff, 0x00, 0x13]).unwrap();
+        assert!(file.bytes.is_empty());
+        assert!(file.warning.is_some());
     }
 }

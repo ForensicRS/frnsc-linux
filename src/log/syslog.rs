@@ -29,7 +29,7 @@
 
 use forensic_rs::prelude::*;
 
-use super::text::{hex_encode, scan_lines, systematic_parse_failure};
+use super::text::{hex_encode, read_text_file, scan_lines, systematic_parse_failure, TextFile};
 
 /// Registration id of [`SyslogParserFactory`].
 pub const PARSER_ID: &str = "linux.syslog";
@@ -582,6 +582,9 @@ mod field {
     pub const MSG_ID: &str = "linux.syslog.msg_id";
     pub const STRUCTURED_DATA: &str = "linux.syslog.structured_data";
     pub const YEAR_SOURCE: &str = "linux.syslog.year_source";
+    /// `gzip` when the line was read from a compressed file (`auth.log.2.gz`); the raw fields
+    /// are then the decompressed bytes.
+    pub const COMPRESSION: &str = "linux.syslog.compression";
 }
 
 /// Emits one [`ForensicData`] per non-blank line, from every location the run's
@@ -713,8 +716,12 @@ impl ArtifactParserFactory for SyslogParserFactory {
                 if cancellation.is_cancelled() {
                     return Ok(());
                 }
-                let bytes = match read_file(fs.as_ref(), path.as_path()) {
-                    Ok(bytes) => bytes,
+                let TextFile {
+                    bytes,
+                    compression,
+                    warning,
+                } = match read_text_file(fs.as_ref(), path.as_path(), PARSER_ID) {
+                    Ok(file) => file,
                     Err(e) => {
                         if out.emit(Err(e)).is_stop() {
                             return Ok(());
@@ -760,6 +767,7 @@ impl ArtifactParserFactory for SyslogParserFactory {
                                 &parsed,
                                 timestamp,
                                 year_derivation,
+                                compression,
                             );
                             if out.emit(Ok(data)).is_stop() {
                                 return Ok(());
@@ -783,22 +791,15 @@ impl ArtifactParserFactory for SyslogParserFactory {
                         return Ok(());
                     }
                 }
+                if let Some(e) = warning {
+                    if out.emit(Err(e)).is_stop() {
+                        return Ok(());
+                    }
+                }
             }
             Ok(())
         }))
     }
-}
-
-fn read_file(fs: &dyn FileSystem, path: &FPath) -> ForensicResult<Vec<u8>> {
-    use std::io::Read;
-    let mut file = fs
-        .open(path)
-        .map_err(|e| e.with_path(FPathBuf::from(path.as_str())))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|e| {
-        ForensicError::io_error_with_source(e, format!("{PARSER_ID}: reading {path}"))
-    })?;
-    Ok(bytes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -812,6 +813,7 @@ fn syslog_to_forensic_data(
     parsed: &ParsedSyslogLine,
     timestamp: Option<ForensicTimestamp>,
     year_derivation: Option<YearDerivation>,
+    compression: Option<&'static str>,
 ) -> ForensicData {
     let provenance = source.mint(acquisition, Recovery::Allocated);
     let mut data = ForensicData::new(
@@ -824,6 +826,9 @@ fn syslog_to_forensic_data(
     data.set(field::FORMAT, parsed.format.as_str());
     data.set(field::RAW, String::from_utf8_lossy(raw_line).into_owned());
     data.set(field::RAW_HEX, hex_encode(raw_line));
+    if let Some(compression) = compression {
+        data.set(field::COMPRESSION, compression);
+    }
     if let Some(ts) = timestamp {
         data.set(TIMESTAMP, ts);
     }
@@ -1134,7 +1139,8 @@ mod factory_tests {
 
     fn catalog() -> Arc<dyn ArtifactCatalog> {
         let defs = vec![
-            definition(AUTH_DEF, &[Cow::Borrowed("/var/log/auth.log")]),
+            // As ForensicArtifacts writes it: the rotations (`auth.log.1`, `auth.log.2.gz`) too.
+            definition(AUTH_DEF, &[Cow::Borrowed("/var/log/auth*")]),
             definition(CRON_DEF, &[Cow::Borrowed("/var/log/cron.log")]),
             definition(DAEMON_DEF, &[Cow::Borrowed("/var/log/daemon.log")]),
             definition(KERNEL_DEF, &[Cow::Borrowed("/var/log/kern.log")]),
@@ -1241,6 +1247,35 @@ mod factory_tests {
         // The year is the line's own, not derived from the file.
         assert!(field(records[0], "linux.syslog.year_source").is_none());
         assert_eq!(field(records[1], PROCESS_NAME), Some("sudo"));
+    }
+
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn a_gzipped_rotation_is_read_like_the_live_file() {
+        use std::io::Write;
+        let text =
+            b"2024-05-02T09:14:07.123456+02:00 web02 sshd[4242]: Accepted password for deploy\n";
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(text).unwrap();
+        let vfs = InMemoryVirtualFileSystem::new()
+            .with_file("var/log/auth.log.2.gz", encoder.finish().unwrap());
+        let items = run(&sources(vfs, true));
+        assert!(
+            items.iter().all(|i| i.is_ok()),
+            "unexpected errors: {:?}",
+            items
+                .iter()
+                .filter_map(|i| i.as_ref().err())
+                .collect::<Vec<_>>()
+        );
+        let records: Vec<&ForensicData> = items.iter().filter_map(|i| i.as_ref().ok()).collect();
+        assert_eq!(records.len(), 1);
+        assert_eq!(field(records[0], PROCESS_NAME), Some("sshd"));
+        assert_eq!(field(records[0], "linux.syslog.compression"), Some("gzip"));
+        // The record names the compressed file it came from.
+        assert!(field(records[0], ARTIFACT_PATH)
+            .unwrap()
+            .ends_with("var/log/auth.log.2.gz"));
     }
 
     #[test]

@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 
 use forensic_rs::prelude::*;
 
-use crate::log::text::{scan_lines, TextLine};
+use crate::log::text::{read_text_file, scan_lines, TextFile, TextLine};
 
 /// Registration id of [`PackagesParserFactory`].
 pub const PARSER_ID: &str = "linux.packages";
@@ -528,6 +528,8 @@ mod field {
     pub const SOURCE_FORMAT: &str = "linux.packages.source_format";
     pub const VERSION_OLD: &str = "linux.packages.version_old";
     pub const RAW: &str = "linux.packages.raw";
+    /// `gzip` when the record was read from a compressed file (`dpkg.log.2.gz`).
+    pub const COMPRESSION: &str = "linux.packages.compression";
     pub const EXTRA_PREFIX: &str = "linux.packages.";
 }
 
@@ -693,8 +695,12 @@ impl ArtifactParserFactory for PackagesParserFactory {
                 if cancellation.is_cancelled() {
                     return Ok(());
                 }
-                let bytes = match read_file(fs.as_ref(), path.as_path()) {
-                    Ok(bytes) => bytes,
+                let TextFile {
+                    bytes,
+                    compression,
+                    warning,
+                } = match read_text_file(fs.as_ref(), path.as_path(), PARSER_ID) {
+                    Ok(file) => file,
                     Err(e) => {
                         if out.emit(Err(e)).is_stop() {
                             return Ok(());
@@ -709,7 +715,7 @@ impl ArtifactParserFactory for PackagesParserFactory {
                     if cancellation.is_cancelled() {
                         return Ok(());
                     }
-                    let data = record_to_forensic_data(
+                    let mut data = record_to_forensic_data(
                         &host,
                         definition,
                         format,
@@ -718,6 +724,9 @@ impl ArtifactParserFactory for PackagesParserFactory {
                         acquisition,
                         record,
                     );
+                    if let Some(compression) = compression {
+                        data.set(field::COMPRESSION, compression);
+                    }
                     if out.emit(Ok(data)).is_stop() {
                         return Ok(());
                     }
@@ -732,22 +741,15 @@ impl ArtifactParserFactory for PackagesParserFactory {
                         return Ok(());
                     }
                 }
+                if let Some(e) = warning {
+                    if out.emit(Err(e)).is_stop() {
+                        return Ok(());
+                    }
+                }
             }
             Ok(())
         }))
     }
-}
-
-fn read_file(fs: &dyn FileSystem, path: &FPath) -> ForensicResult<Vec<u8>> {
-    use std::io::Read;
-    let mut file = fs
-        .open(path)
-        .map_err(|e| e.with_path(FPathBuf::from(path.as_str())))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|e| {
-        ForensicError::io_error_with_source(e, format!("{PARSER_ID}: reading {path}"))
-    })?;
-    Ok(bytes)
 }
 
 #[cfg(test)]

@@ -27,12 +27,18 @@ lz4_flex = { version = "0.14", optional = true }
 ruzstd = { version = "0.9", optional = true }
 lzma-rs = { version = "0.3", optional = true }
 siphasher = { version = "1", optional = true }
+# Rotated text logs (`auth.log.2.gz`, `dpkg.log.3.gz`): log/text.rs reads them through a
+# streaming gzip decoder. Pure-Rust backend (miniz_oxide), like the journal codecs.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
 
 [features]
-default = ["journal", "lz4", "zstd"]
+default = ["journal", "lz4", "zstd", "gzip"]
 # Gates `journal/` as a whole; off under --no-default-features, independent of which (if any)
 # codec feature is requested (each codec feature below implies it back on).
 journal = ["dep:siphasher"]
+# Gzip-compressed text logs (logrotate's `compress`). Without it such a file is one error saying
+# so, never thousands of lines of compressed bytes.
+gzip = ["dep:flate2"]
 lz4 = ["journal", "dep:lz4_flex"]
 zstd = ["journal", "dep:ruzstd"]
 # Opt-in, unlike lz4/zstd: XZ was systemd's original journal compression option but LZ4 (and
