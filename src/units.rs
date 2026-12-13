@@ -62,7 +62,12 @@ mod field {
     pub const XINETD_KEY: &str = "linux.units.xinetd.key";
     pub const XINETD_OPERATOR: &str = "linux.units.xinetd.operator";
     pub const XINETD_VALUE: &str = "linux.units.xinetd.value";
+    pub const LINK_TARGET: &str = "linux.units.link_target";
+    pub const MASKED: &str = "linux.units.systemd.masked";
 }
+
+/// Where a masked systemd unit points: systemd will not start a unit linked here.
+const MASK_TARGET: &str = "/dev/null";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -547,16 +552,20 @@ impl ArtifactParserFactory for UnitsParserFactory {
                 if cancellation.is_cancelled() {
                     return Ok(());
                 }
+                // Asked of every file: a link is part of what the unit is (enabled through a
+                // `.wants` link, masked through one to /dev/null), whether or not it resolves.
+                let link = fs.read_link(target.path.as_path()).ok();
                 let bytes = match read_file(fs.as_ref(), target.path.as_path()) {
                     Ok(bytes) => bytes,
                     Err(e) => {
-                        if out.emit(Err(e)).is_stop() {
+                        let item = unreadable(&host, &target, link.as_ref(), e, acquisition);
+                        if out.emit(item).is_stop() {
                             return Ok(());
                         }
                         continue;
                     }
                 };
-                let items: Vec<ForensicResult<ForensicData>> = match target.kind {
+                let mut items: Vec<ForensicResult<ForensicData>> = match target.kind {
                     Kind::Systemd => systemd_records(
                         &host,
                         &target.definition,
@@ -583,6 +592,11 @@ impl ArtifactParserFactory for UnitsParserFactory {
                         acquisition,
                     ),
                 };
+                if let Some(link) = &link {
+                    for data in items.iter_mut().flatten() {
+                        data.set(field::LINK_TARGET, link.as_str().to_string());
+                    }
+                }
                 for item in items {
                     if cancellation.is_cancelled() {
                         return Ok(());
@@ -595,6 +609,43 @@ impl ArtifactParserFactory for UnitsParserFactory {
             Ok(())
         }))
     }
+}
+
+/// What a file that could not be read stands for. A systemd unit linked to `/dev/null` is masked
+/// (systemd refuses to start it, an old way to silence a service): one record says so. A link
+/// to anything else the evidence does not hold is an error naming where it points; any other
+/// failure stands as it is.
+fn unreadable(
+    host: &str,
+    target: &Target,
+    link: Option<&FPathBuf>,
+    error: ForensicError,
+    acquisition: Acquisition,
+) -> ForensicResult<ForensicData> {
+    let Some(link) = link else {
+        return Err(error);
+    };
+    let path = target.path.as_path();
+    if target.kind == Kind::Systemd && link.as_str() == MASK_TARGET {
+        let mut data = new_record(host, Kind::Systemd, &target.source, acquisition);
+        base_fields(&mut data, path, &target.definition, Kind::Systemd);
+        data.set(field::MASKED, true);
+        data.set(field::LINK_TARGET, MASK_TARGET);
+        if let Some(name) = path.file_name().and_then(|n| n.strip_suffix(".service")) {
+            data.set(SERVICE_NAME, name.to_string());
+        }
+        return Ok(data);
+    }
+    if !error.is_path_not_found() {
+        return Err(error);
+    }
+    Err(ForensicError::missing_data(
+        "symlink target",
+        CompactString::from(format!(
+            "{PARSER_ID}: {path} links to {link}, which the evidence does not hold"
+        )),
+    )
+    .with_path(path.to_owned()))
 }
 
 fn read_file(fs: &dyn FileSystem, path: &FPath) -> ForensicResult<Vec<u8>> {
@@ -857,6 +908,73 @@ mod factory_tests {
         let vfs = InMemoryVirtualFileSystem::new().with_file("etc/xinetd.d/ssh", bytes.to_vec());
         let items = run(&sources(vfs));
         assert!(items.iter().any(|i| i.is_err()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unit_linked_to_dev_null_is_reported_masked_and_a_dangling_link_names_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("frnsc_linux_units_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let units = base.join("etc/systemd/system");
+        std::fs::create_dir_all(base.join("usr/lib/systemd/system")).unwrap();
+        std::fs::create_dir_all(&units).unwrap();
+        std::fs::write(
+            base.join("usr/lib/systemd/system/cron.service"),
+            b"[Service]\nExecStart=/usr/sbin/cron\n",
+        )
+        .unwrap();
+        symlink("/dev/null", units.join("sudo.service")).unwrap();
+        symlink(
+            "/usr/lib/systemd/system/cron.service",
+            units.join("cron.service"),
+        )
+        .unwrap();
+        symlink("/opt/gone.service", units.join("gone.service")).unwrap();
+
+        let root = base.to_string_lossy().into_owned();
+        let vfs: Arc<dyn FileSystem> = Arc::new(ChRootFileSystem::new(
+            root.as_str(),
+            Arc::new(StdVirtualFS::confined_to(&root).unwrap()),
+        ));
+        let sources = TriageSources::builder()
+            .vfs(vfs)
+            .acquisition(Acquisition::ImageRead)
+            .catalog(catalog())
+            .build();
+        let items = run(&sources);
+        std::fs::remove_dir_all(&base).unwrap();
+
+        let records: Vec<&ForensicData> = items.iter().filter_map(|i| i.as_ref().ok()).collect();
+        let masked: Vec<&&ForensicData> = records
+            .iter()
+            .filter(|r| r.field_as_bool(field::MASKED) == Some(true))
+            .collect();
+        assert_eq!(masked.len(), 1, "{items:?}");
+        assert_eq!(field(masked[0], SERVICE_NAME), Some("sudo"));
+        assert_eq!(field(masked[0], field::LINK_TARGET), Some("/dev/null"));
+
+        // A link that resolves inside the evidence is read, and keeps where it pointed.
+        let cron: Vec<&&ForensicData> = records
+            .iter()
+            .filter(|r| field(r, SERVICE_NAME) == Some("cron"))
+            .collect();
+        assert_eq!(cron.len(), 1);
+        assert!(cron
+            .iter()
+            .all(|r| field(r, field::LINK_TARGET) == Some("/usr/lib/systemd/system/cron.service")));
+
+        let errors: Vec<String> = items
+            .iter()
+            .filter_map(|i| i.as_ref().err())
+            .map(|e| e.to_string())
+            .collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("links to /opt/gone.service"),
+            "{errors:?}"
+        );
     }
 
     #[test]
