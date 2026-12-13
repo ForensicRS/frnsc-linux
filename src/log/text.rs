@@ -140,11 +140,12 @@ pub fn read_text_file(fs: &dyn FileSystem, path: &FPath, parser: &str) -> Forens
 
 #[cfg(feature = "gzip")]
 fn gunzip(raw: &[u8], path: &FPath) -> ForensicResult<TextFile> {
-    use std::io::Read;
     let mut bytes = Vec::new();
-    let read = flate2::read::MultiGzDecoder::new(raw)
-        .take(MAX_DECOMPRESSED_BYTES + 1)
-        .read_to_end(&mut bytes);
+    let read = read_capped(
+        &mut flate2::read::MultiGzDecoder::new(raw),
+        &mut bytes,
+        MAX_DECOMPRESSED_BYTES + 1,
+    );
     // `read_to_end` keeps what it decoded before an error: the lines before a corrupt or
     // truncated tail are still evidence.
     let warning = match read {
@@ -182,6 +183,30 @@ fn gunzip(raw: &[u8], path: &FPath) -> ForensicResult<TextFile> {
         compression: Some("gzip"),
         warning,
     })
+}
+
+/// `read_to_end` of at most `limit` bytes, keeping what was read before an error, without letting
+/// the buffer's doubling growth reserve past `limit` (it would reserve 1 GiB to hold the byte
+/// that makes 512 MiB + 1).
+#[cfg(feature = "gzip")]
+fn read_capped(src: &mut impl std::io::Read, out: &mut Vec<u8>, limit: u64) -> std::io::Result<()> {
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut chunk = vec![0u8; 64 * 1024];
+    while out.len() < limit {
+        let want = chunk.len().min(limit - out.len());
+        let n = match src.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if out.capacity() - out.len() < n {
+            let grown = out.len().saturating_mul(2).max(out.len() + n).min(limit);
+            out.reserve_exact(grown - out.len());
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(())
 }
 
 #[cfg(not(feature = "gzip"))]
@@ -389,6 +414,30 @@ mod gzip_tests {
         assert!(body.starts_with(&file.bytes));
         let warning = file.warning.expect("a cut stream is reported").to_string();
         assert!(warning.contains("cut short"), "{warning}");
+    }
+
+    /// A gzip bomb (513 members of 1 MiB of newlines each, ~0.5 MiB on disk) stops at
+    /// [`MAX_DECOMPRESSED_BYTES`], says so, and never allocates past the cap on the way: growing
+    /// the buffer by doubling used to reserve 1 GiB to hold the last byte over 512 MiB.
+    #[test]
+    fn a_gzip_bomb_stops_at_the_cap_without_allocating_past_it() {
+        let member = gzip(&vec![b'\n'; 1024 * 1024]);
+        let members = MAX_DECOMPRESSED_BYTES as usize / (1024 * 1024) + 1;
+        let bomb: Vec<u8> = member
+            .iter()
+            .copied()
+            .cycle()
+            .take(member.len() * members)
+            .collect();
+        let file = read("auth.log.2.gz", bomb).unwrap();
+        assert_eq!(file.bytes.len() as u64, MAX_DECOMPRESSED_BYTES);
+        assert!(
+            file.bytes.capacity() as u64 <= MAX_DECOMPRESSED_BYTES + 64 * 1024,
+            "reserved {} bytes for a {MAX_DECOMPRESSED_BYTES}-byte cap",
+            file.bytes.capacity()
+        );
+        let warning = file.warning.expect("the cap is reported");
+        assert_eq!(warning.kind(), ErrorKind::LimitExceeded);
     }
 
     #[test]

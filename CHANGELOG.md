@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `linux.journal` no longer panics (or, without overflow checks, scans from a wrapped offset) on
   a header whose `header_size` is close to `u64::MAX`: the recovery scan's bound check
   overflowed. Found by fuzzing.
+- A gzip-compressed log that decompresses past the 512 MiB cap no longer reserves 1 GiB on the
+  way: the decompression buffer grows in bounded steps and stops at the cap.
 - `linux.units` no longer reports an `IsADirectory` error for each `/etc/rcN.d`: the KB's
   `LinuxSysVInit` lists `/etc/rc*.d` beside `/etc/rc*.d/*`, and a target that is a directory is
   now skipped (its scripts are read as their own targets).
