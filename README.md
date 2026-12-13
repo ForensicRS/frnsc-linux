@@ -15,6 +15,35 @@ cargo test -p frnsc-linux
 ../forensic-testenv/tools/fetch.py --crate frnsc-linux   # real-world samples for the integration tests
 ```
 
+### Fuzzing
+
+`fuzz/` holds cargo-fuzz targets, one per family of evidence parsers. Every input is hostile: a
+crash, a timeout or an out-of-memory report from libFuzzer is a finding, and each fix keeps a
+regression unit test built from a minimal synthetic input.
+
+| Target | Entry point |
+|---|---|
+| `journal_file` | `journal::JournalFile::parse` + `read_all` (indexed walk and recovery scan, every field resolved and decompressed), then `JournalEventLogReader::query` streamed to the end |
+| `journal_decompress` | `journal::compress::decompress`, every codec (`xz`, `lz4`, `zstd`); output must stay under the cap |
+| `utmp_records` | `unix::utmp::scan_records`, `scan_lastlog_records`, `parse_record` (both layouts), `parse_lastlog_record` |
+| `text_lines` | `log::text::scan_lines`, then each line through `log::syslog::parse_line` (+ `YearTracker`) and `log::audit::parse_line` |
+| `gzip_text` | `log::text::read_text_file`; asserts the result never passes `MAX_DECOMPRESSED_BYTES` (512 MiB) |
+| `artifact_parsers` | every `standard_parsers()` factory over an in-memory filesystem: the first byte picks the artifact (`SLOTS`), the rest is the file. Covers audit event grouping, Docker/CRI line reassembly, shell histories, accounts, SSH, schedules, units, identity, packages, utmp, journal |
+
+Two budgets keep `journal` bounded, never bypass them: `compress::MAX_DECOMPRESSED_SIZE` per field
+and the per-read `resolution_budget` in `journal/reader.rs` (a `DATA` object can be referenced by
+any number of items). Seeds are synthetic only: forensic-testenv's generators (`journal.sh`,
+`utmp.py`, `textlogs/`; journals shrunk by dropping the hash tables, which the reader does not
+use) and hand-written lines. Never seed from a host's own logs or case evidence: crash inputs
+carry the seed's bytes.
+
+```sh
+cargo +nightly fuzz run journal_file fuzz/corpus/journal_file -- -max_total_time=600 -timeout=10 \
+  -malloc_limit_mb=2048 -rss_limit_mb=2048 -max_len=16384
+cargo +nightly fuzz run gzip_text fuzz/corpus/gzip_text -- -max_total_time=600 -timeout=10 \
+  -malloc_limit_mb=2048 -rss_limit_mb=2048
+```
+
 ## Coverage and limitations
 
 - `unix::utmp` — byte-level `utmp`/`wtmp`/`btmp` fixed-size record layout (both the 384-byte

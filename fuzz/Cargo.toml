@@ -1,0 +1,62 @@
+[package]
+name = "frnsc-linux-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not part of the parent package's build: `cargo +nightly fuzz run <target>` from the repo root.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+forensic-rs = "0.14"
+
+[dependencies.frnsc-linux]
+path = ".."
+# Every codec, `xz` included (off by default in the crate), so the fuzzer reaches all of them.
+features = ["journal", "lz4", "zstd", "xz", "gzip"]
+
+[[bin]]
+name = "journal_file"
+path = "fuzz_targets/journal_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "journal_decompress"
+path = "fuzz_targets/journal_decompress.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "utmp_records"
+path = "fuzz_targets/utmp_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text_lines"
+path = "fuzz_targets/text_lines.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gzip_text"
+path = "fuzz_targets/gzip_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "artifact_parsers"
+path = "fuzz_targets/artifact_parsers.rs"
+test = false
+doc = false
+bench = false
