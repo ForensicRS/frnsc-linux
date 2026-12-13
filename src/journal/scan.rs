@@ -72,7 +72,11 @@ pub fn scan(win: &Window<'_>, header_size: u64, compact: bool, max_objects: u64)
     let end = win.file_len().min(win.declared_end());
     let mut objects_seen: u64 = 0;
 
-    while cursor + object::OBJECT_HEADER_SIZE <= end {
+    // `checked_add`: `header_size` (the first cursor) is the header's word, and can be anything.
+    while cursor
+        .checked_add(object::OBJECT_HEADER_SIZE)
+        .is_some_and(|header_end| header_end <= end)
+    {
         if objects_seen >= max_objects {
             result.errors.push(ForensicError::invalid_format(
                 "journal recovery scan",
@@ -295,6 +299,17 @@ mod tests {
         let result = scan(&win, 0, false, 1000);
         assert_eq!(result.objects.len(), 2);
         assert_eq!(result.entries.len(), 1);
+    }
+
+    /// Fuzz finding: a header declaring `header_size` near `u64::MAX` overflowed the scan's
+    /// `cursor + 16` bound check (a panic with overflow checks on, a wrapped bound without).
+    #[test]
+    fn a_header_size_near_u64_max_is_an_empty_scan_not_an_overflow() {
+        let buf = entry_object_bytes(1, &[(0, 0)]);
+        let win = Window::new(&buf, u64::MAX - 8, u64::MAX);
+        let result = scan(&win, u64::MAX - 8, false, 1000);
+        assert!(result.objects.is_empty());
+        assert!(result.entries.is_empty());
     }
 
     #[test]

@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   size, at least twice the per-field decompression cap); running out is a `LimitExceeded` error
   at the entry where reading stopped. An entry listed more than once in the entry arrays is read
   once, and the repeats are one error.
+- `linux.journal` no longer panics (or, without overflow checks, scans from a wrapped offset) on
+  a header whose `header_size` is close to `u64::MAX`: the recovery scan's bound check
+  overflowed. Found by fuzzing.
 - `linux.units` no longer reports an `IsADirectory` error for each `/etc/rcN.d`: the KB's
   `LinuxSysVInit` lists `/etc/rc*.d` beside `/etc/rc*.d/*`, and a target that is a directory is
   now skipped (its scripts are read as their own targets).
