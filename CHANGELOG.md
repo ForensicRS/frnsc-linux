@@ -23,6 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `linux.journal` (and `JournalFile::read_all`) no longer lets a hostile journal resolve to far
+  more memory than the file holds. Every item of an entry can point at the same large `DATA`
+  object, and every listing of an entry array at the same entry, so a 4 MiB file could ask for
+  half a terabyte of field values (R6). What one read resolves is now budgeted (64 times the file
+  size, at least twice the per-field decompression cap); running out is a `LimitExceeded` error
+  at the entry where reading stopped. An entry listed more than once in the entry arrays is read
+  once, and the repeats are one error.
 - `linux.units` no longer reports an `IsADirectory` error for each `/etc/rcN.d`: the KB's
   `LinuxSysVInit` lists `/etc/rc*.d` beside `/etc/rc*.d/*`, and a target that is a directory is
   now skipped (its scripts are read as their own targets).

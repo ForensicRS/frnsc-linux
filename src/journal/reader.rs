@@ -99,6 +99,22 @@ fn safety_hop_limit(file_len: u64) -> u64 {
     (file_len / 16).max(4096)
 }
 
+/// How much one [`JournalFile::read_all`] may resolve, in bytes: every resolved entry and field
+/// is charged what it holds in memory (see `ResolveBudget`). A `DATA` object is shared by every
+/// entry that has the same field, so what a file resolves to is larger than the file, but only by
+/// a bounded factor in a real journal; a hostile one can point every item of every entry at one
+/// large object, which without a budget grows with the square of the file size. The floor lets a
+/// small file still hold two fields of the full per-field cap.
+fn resolution_budget(file_len: u64, max_decompressed: u64) -> u64 {
+    file_len
+        .saturating_mul(RESOLUTION_BYTES_PER_FILE_BYTE)
+        .max(max_decompressed.saturating_mul(2))
+}
+
+/// See [`resolution_budget`]. A real entry resolves to well under 16 times its on-disk size
+/// (about 25 items of 16 bytes, each a ~100-byte field record plus its value twice over).
+const RESOLUTION_BYTES_PER_FILE_BYTE: u64 = 64;
+
 impl JournalFile {
     /// Parses just the header. Bounds-checked and cheap — the indexed/recovery walks only happen
     /// in [`Self::read_all`], not here, so a caller that only wants
@@ -126,6 +142,7 @@ impl JournalFile {
 
         let mut entries: Vec<ForensicResult<ResolvedEntry>> = Vec::new();
         let mut hash_stats = HashStats::default();
+        let mut budget = ResolveBudget::new(resolution_budget(win.file_len(), max_decompressed));
 
         let chain = array::walk_chain(&win, self.header.entry_array_offset, compact, hop_limit);
         if chain.cycle_detected {
@@ -150,8 +167,18 @@ impl JournalFile {
         }
         let mut indexed_summaries: Vec<IntegrityEntry> = Vec::with_capacity(item_offsets.len());
         let mut reachable: BTreeSet<u64> = BTreeSet::new();
+        // Every offset the entry arrays list, resolved or not: a repeat is resolved only once.
+        let mut listed: BTreeSet<u64> = BTreeSet::new();
+        let mut repeats: u64 = 0;
+        let mut first_repeat: Option<u64> = None;
+        let mut out_of_budget = false;
 
         for offset in item_offsets {
+            if !listed.insert(offset) {
+                repeats += 1;
+                first_repeat.get_or_insert(offset);
+                continue;
+            }
             match parse_and_resolve_entry(
                 &win,
                 &self.header,
@@ -159,7 +186,13 @@ impl JournalFile {
                 compact,
                 max_decompressed,
                 &mut hash_stats,
+                &mut budget,
             ) {
+                Err(Unresolved::OutOfBudget(e)) => {
+                    entries.push(Err(e));
+                    out_of_budget = true;
+                    break;
+                }
                 Ok((entry, mut field_errors)) => {
                     indexed_summaries.push(IntegrityEntry {
                         offset: entry.offset,
@@ -171,8 +204,18 @@ impl JournalFile {
                     entries.append(&mut field_errors);
                     entries.push(Ok(entry));
                 }
-                Err(e) => entries.push(Err(e.with_offset(offset))),
+                Err(Unresolved::Invalid(e)) => entries.push(Err(e.with_offset(offset))),
             }
+        }
+        if repeats > 0 {
+            entries.push(Err(ForensicError::invalid_format(
+                "journal entry array chain",
+                format!(
+                    "the entry arrays list {repeats} entry offset(s) already listed before (first \
+                     repeat: offset {}); each entry was read once",
+                    first_repeat.unwrap_or_default()
+                ),
+            )));
         }
 
         let recovery = scan::scan(
@@ -182,17 +225,27 @@ impl JournalFile {
             self.header.n_objects.saturating_add(hop_limit),
         );
         for (offset, entry_obj) in &recovery.entries {
+            if out_of_budget {
+                break;
+            }
             if reachable.contains(offset) {
                 continue;
             }
-            let (fields, mut field_errors) = resolve_fields(
+            let (fields, mut field_errors) = match resolve_fields(
                 &win,
                 &self.header,
                 entry_obj,
                 compact,
                 max_decompressed,
                 &mut hash_stats,
-            );
+                &mut budget,
+            ) {
+                Ok(resolved) => resolved,
+                Err(e) => {
+                    entries.push(Err(e));
+                    break;
+                }
+            };
             entries.append(&mut field_errors);
             entries.push(Ok(ResolvedEntry {
                 offset: *offset,
@@ -224,6 +277,45 @@ impl JournalFile {
     }
 }
 
+/// What [`JournalFile::read_all`] has left of its [`resolution_budget`]. Each resolved entry is
+/// charged its record and one field record per item up front, and each field its value bytes
+/// (held twice: raw and decoded), so the charge follows what the result holds in memory.
+struct ResolveBudget {
+    max: u64,
+    used: u64,
+}
+
+impl ResolveBudget {
+    fn new(max: u64) -> Self {
+        ResolveBudget { max, used: 0 }
+    }
+
+    /// Charges `bytes`, or returns the error that ends the read when they do not fit.
+    fn charge(&mut self, bytes: u64, offset: u64) -> ForensicResult<()> {
+        let would_total = self.used.saturating_add(bytes);
+        if would_total > self.max {
+            return Err(ForensicError::limit_exceeded(
+                "resolving journal entries: the entries from this offset on were not read",
+                forensic_rs::core::limits::LimitExceeded::MaterializedBytes {
+                    at: would_total,
+                    max: self.max,
+                },
+            )
+            .with_offset(offset));
+        }
+        self.used = would_total;
+        Ok(())
+    }
+}
+
+/// Why an entry the entry arrays list was not resolved.
+enum Unresolved {
+    /// The entry object itself is unreadable; the next one is still tried.
+    Invalid(ForensicError),
+    /// The [`ResolveBudget`] ran out: nothing more is resolved.
+    OutOfBudget(ForensicError),
+}
+
 #[derive(Default)]
 struct HashStats {
     item_hash_mismatches: u64,
@@ -239,9 +331,11 @@ fn parse_and_resolve_entry(
     compact: bool,
     max_decompressed: u64,
     hash_stats: &mut HashStats,
-) -> ForensicResult<(ResolvedEntry, Vec<ForensicResult<ResolvedEntry>>)> {
-    let obj_header = object::parse_header(win, offset)?;
-    let entry_obj = object::parse_entry_object(win, offset, &obj_header, compact)?;
+    budget: &mut ResolveBudget,
+) -> Result<(ResolvedEntry, Vec<ForensicResult<ResolvedEntry>>), Unresolved> {
+    let entry_obj = object::parse_header(win, offset)
+        .and_then(|h| object::parse_entry_object(win, offset, &h, compact))
+        .map_err(Unresolved::Invalid)?;
     let (fields, field_errors) = resolve_fields(
         win,
         header,
@@ -249,7 +343,9 @@ fn parse_and_resolve_entry(
         compact,
         max_decompressed,
         hash_stats,
-    );
+        budget,
+    )
+    .map_err(Unresolved::OutOfBudget)?;
     Ok((
         ResolvedEntry {
             offset: entry_obj.offset,
@@ -279,7 +375,12 @@ fn resolve_fields(
     compact: bool,
     max_decompressed: u64,
     hash_stats: &mut HashStats,
-) -> (Vec<ResolvedField>, Vec<ForensicResult<ResolvedEntry>>) {
+    budget: &mut ResolveBudget,
+) -> ForensicResult<(Vec<ResolvedField>, Vec<ForensicResult<ResolvedEntry>>)> {
+    let record_bytes = (entry.items.len() as u64)
+        .saturating_mul(std::mem::size_of::<ResolvedField>() as u64)
+        .saturating_add(std::mem::size_of::<ResolvedEntry>() as u64);
+    budget.charge(record_bytes, entry.offset)?;
     let mut fields = Vec::with_capacity(entry.items.len());
     let mut errors: Vec<ForensicResult<ResolvedEntry>> = Vec::new();
 
@@ -287,7 +388,7 @@ fn resolve_fields(
         if item.object_offset == 0 {
             continue; // an empty/unused item slot, not a real reference
         }
-        let data_obj = match object::parse_header(win, item.object_offset)
+        let mut data_obj = match object::parse_header(win, item.object_offset)
             .and_then(|h| object::parse_data_object(win, item.object_offset, &h, compact))
         {
             Ok(d) => d,
@@ -310,7 +411,7 @@ fn resolve_fields(
         }
 
         let decompressed = match data_obj.compression {
-            None => data_obj.payload_raw.clone(),
+            None => std::mem::take(&mut data_obj.payload_raw),
             Some(codec) => {
                 match compress::decompress(codec, &data_obj.payload_raw, max_decompressed) {
                     Ok(bytes) => bytes,
@@ -321,6 +422,8 @@ fn resolve_fields(
                 }
             }
         };
+
+        budget.charge((decompressed.len() as u64).saturating_mul(2), entry.offset)?;
 
         let recomputed = if header.is_keyed_hash() {
             hash::keyed_hash64(&decompressed, &header.file_id)
@@ -357,7 +460,7 @@ fn resolve_fields(
             }
         }
     }
-    (fields, errors)
+    Ok((fields, errors))
 }
 
 /// Splits a decompressed `DATA` payload at its first `=` into `(name, value)`, both as byte
@@ -588,6 +691,139 @@ mod tests {
             record.data.get("PRIORITY"),
             Some(&Field::Text(Text::Owned("3".to_string())))
         );
+    }
+
+    /// A regular-layout journal: the 272-byte header, then `objects` laid out back to back from
+    /// offset 272 (each padded to 8 bytes), with `entry_array_offset` set to `array_offset`.
+    fn journal_bytes(objects: &[Vec<u8>], array_offset: u64) -> Vec<u8> {
+        let mut buf = header::SIGNATURE.to_vec();
+        buf.resize(272, 0);
+        buf[88..96].copy_from_slice(&272u64.to_le_bytes()); // header_size
+        buf[176..184].copy_from_slice(&array_offset.to_le_bytes()); // entry_array_offset
+        for object in objects {
+            buf.extend_from_slice(object);
+            buf.resize(buf.len().div_ceil(8) * 8, 0);
+        }
+        let arena = buf.len() as u64 - 272;
+        buf[96..104].copy_from_slice(&arena.to_le_bytes()); // arena_size
+        buf
+    }
+
+    fn object_header(object_type: u8, size: u64) -> Vec<u8> {
+        let mut buf = vec![object_type, 0, 0, 0, 0, 0, 0, 0];
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf
+    }
+
+    /// An uncompressed regular `DATA` object holding `payload`.
+    fn data_object(payload: &[u8]) -> Vec<u8> {
+        let mut buf = object_header(1, 16 + 48 + payload.len() as u64);
+        buf.extend_from_slice(&hash::jenkins_hash64(payload).to_le_bytes());
+        buf.extend_from_slice(&[0u8; 40]); // next_hash .. n_entries
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    /// A regular `ENTRY` object whose items reference `data_offsets` (each with hash 0).
+    fn entry_object(seqnum: u64, data_offsets: &[u64]) -> Vec<u8> {
+        let mut buf = object_header(3, 16 + 48 + 16 * data_offsets.len() as u64);
+        buf.extend_from_slice(&seqnum.to_le_bytes());
+        buf.extend_from_slice(&1_700_000_000_000_000u64.to_le_bytes()); // realtime
+        buf.extend_from_slice(&0u64.to_le_bytes()); // monotonic
+        buf.extend_from_slice(&[0u8; 16]); // boot_id
+        buf.extend_from_slice(&0u64.to_le_bytes()); // xor_hash
+        for offset in data_offsets {
+            buf.extend_from_slice(&offset.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+        }
+        buf
+    }
+
+    fn entry_array_object(items: &[u64]) -> Vec<u8> {
+        let mut buf = object_header(6, 16 + 8 + 8 * items.len() as u64);
+        buf.extend_from_slice(&0u64.to_le_bytes()); // next_entry_array_offset
+        for item in items {
+            buf.extend_from_slice(&item.to_le_bytes());
+        }
+        buf
+    }
+
+    fn padded_len(object: &[u8]) -> u64 {
+        object.len().div_ceil(8) as u64 * 8
+    }
+
+    fn resolved_value_bytes(result: &JournalReadResult) -> u64 {
+        result
+            .entries
+            .iter()
+            .filter_map(|e| e.as_ref().ok())
+            .flat_map(|e| e.fields.iter())
+            .map(|f| f.value_raw.len() as u64)
+            .sum()
+    }
+
+    /// R6: one `DATA` object referenced by every item of one `ENTRY` used to be copied out once
+    /// per item, so a file of `n` bytes resolved to about `n * n / 32` bytes (a 4 MiB file to
+    /// half a terabyte). What one `read_all` resolves is now budgeted, and running out is a
+    /// `LimitExceeded` error, not an allocation.
+    #[test]
+    fn a_data_object_referenced_by_every_item_is_bounded_by_the_resolution_budget() {
+        let data = data_object(&[b"MESSAGE=".as_slice(), &[b'x'; 64 * 1024]].concat());
+        let data_offset = 272;
+        let entry_offset = data_offset + padded_len(&data);
+        let entry = entry_object(1, &vec![data_offset; 2048]);
+        let array_offset = entry_offset + padded_len(&entry);
+        let array = entry_array_object(&[entry_offset]);
+        let bytes = journal_bytes(&[data, entry, array], array_offset);
+        let file_len = bytes.len() as u64;
+        let max_decompressed = 1024 * 1024;
+
+        let result = JournalFile::parse(bytes)
+            .unwrap()
+            .read_all(max_decompressed);
+
+        let budget = resolution_budget(file_len, max_decompressed);
+        assert!(
+            resolved_value_bytes(&result) <= budget,
+            "resolved {} value bytes from a {file_len}-byte file, past the {budget}-byte budget",
+            resolved_value_bytes(&result)
+        );
+        assert!(
+            result.entries.iter().any(|e| e
+                .as_ref()
+                .is_err_and(|e| e.kind() == ErrorKind::LimitExceeded)),
+            "running out of the budget must be reported"
+        );
+    }
+
+    /// R6: an entry array listing the same `ENTRY` offset over and over resolved that entry once
+    /// per listing. It is now resolved once, and the repeats are one error.
+    #[test]
+    fn an_entry_listed_twice_in_the_entry_array_is_resolved_once() {
+        let data = data_object(b"MESSAGE=hello");
+        let data_offset = 272;
+        let entry_offset = data_offset + padded_len(&data);
+        let entry = entry_object(1, &[data_offset]);
+        let array_offset = entry_offset + padded_len(&entry);
+        let array = entry_array_object(&vec![entry_offset; 1000]);
+        let bytes = journal_bytes(&[data, entry, array], array_offset);
+
+        let result = JournalFile::parse(bytes).unwrap().read_all(1024 * 1024);
+
+        let ok: Vec<&ResolvedEntry> = result
+            .entries
+            .iter()
+            .filter_map(|e| e.as_ref().ok())
+            .collect();
+        assert_eq!(ok.len(), 1, "the entry must be resolved exactly once");
+        assert!(!ok[0].recovery_only);
+        let errors: Vec<&ForensicError> = result
+            .entries
+            .iter()
+            .filter_map(|e| e.as_ref().err())
+            .collect();
+        assert_eq!(errors.len(), 1, "the repeats are one error: {errors:?}");
+        assert!(errors[0].to_string().contains("999"), "{}", errors[0]);
     }
 
     #[test]
