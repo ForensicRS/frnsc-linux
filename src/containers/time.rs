@@ -19,7 +19,7 @@ pub(crate) fn parse_rfc3339_nano(s: &str) -> Option<ForensicTimestamp> {
     }
     let digit = |i: usize| -> Option<i64> {
         let c = *b.get(i)?;
-        c.is_ascii_digit().then_some((c - b'0') as i64)
+        c.is_ascii_digit().then(|| (c - b'0') as i64)
     };
     let two = |i: usize| -> Option<i64> { Some(digit(i)? * 10 + digit(i + 1)?) };
     let four = |i: usize| -> Option<i64> {
@@ -217,5 +217,13 @@ mod tests {
             parse_rfc3339_nano("2023-11-15 12:34:56Z").is_none(),
             "only 'T'/'t' separates the date and time, not a space"
         );
+    }
+
+    /// Fuzz finding: a byte below `'0'` where a digit belongs underflowed `c - b'0'`, which was
+    /// computed before the digit check (`then_some` evaluates its argument eagerly).
+    #[test]
+    fn a_byte_below_zero_in_a_digit_position_is_none_not_an_overflow() {
+        assert!(parse_rfc3339_nano(" 023-11-15T12:34:56Z").is_none());
+        assert!(parse_rfc3339_nano("2023-11-15T12:34:5\u{1}Z").is_none());
     }
 }

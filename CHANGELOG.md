@@ -35,6 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overflowed. Found by fuzzing.
 - A gzip-compressed log that decompresses past the 512 MiB cap no longer reserves 1 GiB on the
   way: the decompression buffer grows in bounded steps and stops at the cap.
+- `linux.containers` no longer panics (with overflow checks on) on a Docker or CRI timestamp with a
+  byte below `'0'` where a digit belongs: the digit was converted before it was checked. Found by
+  fuzzing.
 - `linux.units` no longer reports an `IsADirectory` error for each `/etc/rcN.d`: the KB's
   `LinuxSysVInit` lists `/etc/rc*.d` beside `/etc/rc*.d/*`, and a target that is a directory is
   now skipped (its scripts are read as their own targets).
