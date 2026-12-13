@@ -552,6 +552,16 @@ impl ArtifactParserFactory for UnitsParserFactory {
                 if cancellation.is_cancelled() {
                     return Ok(());
                 }
+                // The KB's `LinuxSysVInit` lists `/etc/rc*.d` beside `/etc/rc*.d/*`, so a FILE
+                // pattern hands back the run-level directories too: their scripts are their
+                // own targets, and the directory itself holds nothing to read.
+                if fs
+                    .metadata(target.path.as_path())
+                    .is_ok_and(|meta| meta.is_dir())
+                {
+                    debug!("{PARSER_ID}: {}: a directory, skipped", target.path);
+                    continue;
+                }
                 // Asked of every file: a link is part of what the unit is (enabled through a
                 // `.wants` link, masked through one to /dev/null), whether or not it resolves.
                 let link = fs.read_link(target.path.as_path()).ok();
@@ -765,6 +775,7 @@ mod factory_tests {
                 "LinuxSysVInit",
                 &[
                     Cow::Borrowed("/etc/rc.local"),
+                    Cow::Borrowed("/etc/rc*.d"),
                     Cow::Borrowed("/etc/rc*.d/*"),
                     Cow::Borrowed("/etc/rc.d/init.d/*"),
                 ],
@@ -873,6 +884,8 @@ mod factory_tests {
         let items = run(&sources(vfs));
         let records: Vec<&ForensicData> = items.iter().filter_map(|i| i.as_ref().ok()).collect();
         assert_eq!(records.len(), 1);
+        // `/etc/rc*.d` in the KB also resolves `etc/rc2.d` itself: skipped, not an error.
+        assert!(items.iter().all(|i| i.is_ok()), "{items:?}");
         assert_eq!(field(records[0], field::RC_ACTION), Some("start"));
         assert_eq!(records[0].field_as_u64(field::RC_SEQUENCE), Some(20));
         assert_eq!(

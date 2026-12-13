@@ -20,3 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `linux.packages`, with `*.compression = gzip` on each record. Output is capped at 512 MiB
   per file; a corrupt or cut stream keeps the lines decoded so far and adds an error. On by
   default through the `gzip` feature; without it a gzip file is one `unsupported` error.
+
+### Fixed
+
+- `linux.units` no longer reports an `IsADirectory` error for each `/etc/rcN.d`: the KB's
+  `LinuxSysVInit` lists `/etc/rc*.d` beside `/etc/rc*.d/*`, and a target that is a directory is
+  now skipped (its scripts are read as their own targets).
