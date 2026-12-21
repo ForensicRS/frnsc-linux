@@ -409,12 +409,25 @@ fn uac_log_beyond_the_line_limit_is_not_read() {
 }
 
 #[test]
-fn standard_parsers_registers_linux_collector() {
-    let ids: Vec<String> = frnsc_linux::standard_parsers()
-        .iter()
-        .map(|p| p.descriptor().id.to_string())
-        .collect();
-    assert!(ids.iter().any(|i| i == "linux.collector"));
+fn collector_parsers_register_the_five_and_standard_parsers_none_of_them() {
+    let ids = |parsers: Vec<std::sync::Arc<dyn ArtifactParserFactory>>| -> Vec<String> {
+        parsers
+            .iter()
+            .map(|p| p.descriptor().id.to_string())
+            .collect()
+    };
+    let collector = ids(frnsc_linux::collector_parsers());
+    let standard = ids(frnsc_linux::standard_parsers());
+    for id in [
+        "linux.collector",
+        "linux.bodyfile",
+        "linux.processes",
+        "linux.sockets",
+        "linux.hashes",
+    ] {
+        assert!(collector.iter().any(|i| i == id), "{collector:?}");
+        assert!(!standard.iter().any(|i| i == id), "{standard:?}");
+    }
 }
 
 /// Real UAC collection, extracted: set `FRNSC_LINUX_UAC_SAMPLE` to its folder. Asserts structure only.

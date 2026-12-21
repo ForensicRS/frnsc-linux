@@ -1,5 +1,5 @@
 //! `cargo +nightly fuzz run artifact_parsers`: hostile file contents through every
-//! `frnsc_linux::standard_parsers()` factory, the way the pipeline runs them: an in-memory
+//! `frnsc_linux::standard_parsers()` and `collector_parsers()` factory, the way the pipeline runs them: an in-memory
 //! filesystem, an artifact catalog, `open`, then the record stream drained to the end. This is
 //! where whole-file logic gets fuzzed: syslog and packages logs (gzip rotations included), audit
 //! event grouping, Docker `json-file` and CRI line reassembly, shell histories, accounts, SSH
@@ -195,6 +195,9 @@ const SLOTS: &[(&str, &str, &str, Option<&str>)] = &[
     ),
 ];
 
+// The selector's low six bits pick the slot.
+const _: () = assert!(SLOTS.len() + UAC_SLOTS.len() <= 64);
+
 /// `(file of a UAC collection the input is written to, companion file)`; the companion lets the
 /// join logic (ps files merged by pid, lsof joined to /proc/net) see a second file.
 const UAC_SLOTS: &[(&str, Option<&str>)] = &[
@@ -313,7 +316,10 @@ fuzz_target!(|data: &[u8]| {
     let cancellation = CancellationToken::new();
     let ctx = ParseContext::new(&sources, &triage, &cancellation);
 
-    for parser in frnsc_linux::standard_parsers() {
+    for parser in frnsc_linux::standard_parsers()
+        .into_iter()
+        .chain(frnsc_linux::collector_parsers())
+    {
         if !parser.can_parse(&ctx) {
             continue;
         }

@@ -19,6 +19,8 @@ bodyfile (one record per file with `file.mtime`/`file.ctime` and the other times
 host was UTC (else the raw text, no time), `process.uptime` for `etime`, and `process.executable` from
 `running_processes_full_paths.txt` by pid. `linux.sockets` reads the collection's `ss`, `lsof -nPli` and `/proc/net` dumps (IPv4/IPv6, scope ids, one record per pid holding a socket, deduplicated; `ss` first, the others only when it gave nothing), with `source.*`, `destination.*`, `network.*`, `process.*` and `user.*` fields and no time. `linux.hashes` reads the `md5sum`/`sha1sum` lists of executables and running processes (`<hex>  <path>` or `<hex> *<path>`; the algorithm comes from the digest length; one record per line with `file.path`, `file.hash.md5`/`sha1`/`sha256` and `linux.hashes.source`, no time, no merge across lists).
 
+These five parsers are returned by `collector_parsers()`, not by `standard_parsers()`: run `collector_parsers()` on the collection-root filesystem and `standard_parsers()` on `Layout::chroot(fs)`. On the chrooted view `detect` would find a generic root and contradict the first `linux.collector` record, and a pipeline that registers `standard_parsers()` on a plain Linux image must not get a stray `linux.collector` record.
+
 ## Development
 
 This crate is meant to be developed inside the ForensicRS workspace
@@ -42,7 +44,7 @@ regression unit test built from a minimal synthetic input.
 | `utmp_records` | `unix::utmp::scan_records`, `scan_lastlog_records`, `parse_record` (both layouts), `parse_lastlog_record` |
 | `text_lines` | `log::text::scan_lines`, then each line through `log::syslog::parse_line` (+ `YearTracker`) and `log::audit::parse_line` |
 | `gzip_text` | `log::text::read_text_file`; asserts the result never passes `MAX_DECOMPRESSED_BYTES` (512 MiB) |
-| `artifact_parsers` | every `standard_parsers()` factory over an in-memory filesystem: the first byte picks the artifact (`SLOTS`, then `UAC_SLOTS`), the rest is the file. Covers audit event grouping, Docker/CRI line reassembly, shell histories, accounts, SSH, schedules, units, identity, packages, utmp, journal, and the UAC text outputs (`linux.bodyfile`, `linux.processes`, `linux.sockets`, `linux.hashes`, written into a synthetic UAC tree) |
+| `artifact_parsers` | every `standard_parsers()` and `collector_parsers()` factory over an in-memory filesystem: the first byte picks the artifact (`SLOTS`, then `UAC_SLOTS`), the rest is the file. Covers audit event grouping, Docker/CRI line reassembly, shell histories, accounts, SSH, schedules, units, identity, packages, utmp, journal, and the UAC text outputs (`linux.bodyfile`, `linux.processes`, `linux.sockets`, `linux.hashes`, written into a synthetic UAC tree) |
 | `collector_detect` | `collector::detect`, `utc_offset_seconds`, `Layout::chroot` and the `linux.collector` parser over a hostile tree (a list of paths) with a hostile `uac.log` |
 
 Two budgets keep `journal` bounded, never bypass them: `compress::MAX_DECOMPRESSED_SIZE` per field

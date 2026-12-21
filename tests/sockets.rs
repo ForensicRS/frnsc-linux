@@ -573,8 +573,16 @@ fn invalid_utf8_in_a_name_is_flagged_lossy() {
 }
 
 #[test]
-fn it_is_registered_with_the_standard_parsers() {
-    let ids: Vec<String> = frnsc_linux::standard_parsers()
+fn it_is_registered_with_the_collector_parsers_not_the_standard_ones() {
+    let standard: Vec<String> = frnsc_linux::standard_parsers()
+        .iter()
+        .map(|p| p.descriptor().id.to_string())
+        .collect();
+    assert!(
+        !standard.iter().any(|i| i == "linux.sockets"),
+        "{standard:?}"
+    );
+    let ids: Vec<String> = frnsc_linux::collector_parsers()
         .iter()
         .map(|p| p.descriptor().id.to_string())
         .collect();
