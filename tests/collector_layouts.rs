@@ -487,3 +487,74 @@ fn candidate_directories_sort_by_path_component() {
         .with_file("a/z/etc/os-release", "x");
     assert_eq!(detect(&vfs).unwrap().unwrap().root.as_str(), "/a/z");
 }
+
+fn zone_vfs(log: &str, extra: &[(&str, &str)]) -> InMemoryVirtualFileSystem {
+    let mut vfs = InMemoryVirtualFileSystem::new()
+        .with_file("uac.log", log.to_string())
+        .with_file("[root]/etc/os-release", "ID=debian\n");
+    for (name, body) in extra {
+        vfs = vfs.with_file(*name, body.to_string());
+    }
+    vfs
+}
+
+fn offset(vfs: InMemoryVirtualFileSystem) -> Option<i32> {
+    let layout = detect(&vfs).unwrap().unwrap();
+    frnsc_linux::collector::utc_offset_seconds(&vfs, &layout)
+}
+
+#[test]
+fn the_utc_offset_is_known_only_when_the_collection_says_utc() {
+    let line = "2026-08-01 09:34:25 +0000 INF";
+    assert_eq!(
+        offset(zone_vfs(&format!("{line} Time zone: Etc/UTC\n"), &[])),
+        Some(0)
+    );
+    assert_eq!(
+        offset(zone_vfs(&format!("{line} Time zone: UTC\n"), &[])),
+        Some(0)
+    );
+    assert_eq!(
+        offset(zone_vfs(&format!("{line} Time zone: Europe/Madrid\n"), &[])),
+        None
+    );
+    // A log with a zone that is not UTC wins over a date.txt that says UTC.
+    assert_eq!(
+        offset(zone_vfs(
+            &format!("{line} Time zone: Europe/Madrid\n"),
+            &[(
+                "live_response/system/date.txt",
+                "Sat Aug  1 09:38:47 UTC 2026\n"
+            )]
+        )),
+        None
+    );
+    // No zone line: nothing is guessed from the log's own +0000, only from date.txt.
+    assert_eq!(offset(zone_vfs(&format!("{line} INF x\n"), &[])), None);
+    assert_eq!(
+        offset(zone_vfs(
+            &format!("{line} INF x\n"),
+            &[(
+                "live_response/system/date.txt",
+                "Sat Aug  1 09:38:47 UTC 2026\n"
+            )]
+        )),
+        Some(0)
+    );
+    assert_eq!(
+        offset(zone_vfs(
+            &format!("{line} INF x\n"),
+            &[(
+                "live_response/system/date.txt",
+                "Sat Aug  1 11:38:47 CEST 2026\n"
+            )]
+        )),
+        None
+    );
+}
+
+#[test]
+fn a_generic_root_has_no_known_offset() {
+    let vfs = InMemoryVirtualFileSystem::new().with_file("etc/os-release", "ID=debian\n");
+    assert_eq!(offset(vfs), None);
+}

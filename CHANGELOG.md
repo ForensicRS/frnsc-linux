@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `linux.processes` reads the ps lists of a collection (UAC's `live_response/process/`) with the header on
+  their first line deciding the columns (`PID USER STARTED COMMAND`, `PID USER ELAPSED COMMAND`, `ps aux`,
+  `ps -ef`/`-efl`, plain `ps`): `process.pid`, `process.parent.pid`, `user.name` (`user.id` for a numeric
+  user), `process.command_line` (spaces, tabs and UTF-8 kept; invalid bytes set
+  `linux.processes.command_lossy`) and `linux.processes.source`. `process.start` and the record's time are set
+  only for an `lstart` column and a host the collection states to be UTC (`Time zone:` of `uac.log`, else
+  `date.txt`), otherwise the text is `linux.processes.start_raw` and there is no time; `etime` is
+  `process.uptime` in seconds. The first ps file is primary; the others and `running_processes_full_paths.txt` only
+  add missing fields by pid (`linux.processes.joined`; `process.executable`, `linux.processes.exe_deleted`)
+  through a map of at most 1,000,000 pids. Lines are cut at 16 MiB (`linux.processes.truncated`), files read to
+  512 MiB, and after 10,000,000 lines the rest is counted in one error. `processes::parse_ps_line` and
+  `parse_exe_line` are the line parsers; `collector::utc_offset_seconds` gives the host's UTC offset when known.
 - `linux.bodyfile` streams the mactime bodyfile of a collection (UAC's `bodyfile/bodyfile.txt`, found through
   `collector::detect`) as one record per file: `file.path`, `file.inode`, `file.mode`, `file.uid`,
   `file.gid`, `file.size`, the four times (`file.accessed`, `file.mtime`, `file.ctime`, `file.created`), `file.hash.md5` and `linux.bodyfile.line_number`. The name

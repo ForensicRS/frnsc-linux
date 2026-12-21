@@ -14,7 +14,8 @@
 //! `features = ["journal"]` (default on), [`journal::JournalParserFactory`] (`linux.journal`) —
 //! are landed, resolved through the run's artifact catalog (no hardcoded paths). [`collector`]
 //! (`linux.collector`) detects what kind of Linux collection a filesystem holds and where, and
-//! [`bodyfile::BodyfileParserFactory`] (`linux.bodyfile`) streams its mactime bodyfile.
+//! [`bodyfile::BodyfileParserFactory`] (`linux.bodyfile`) streams its mactime bodyfile and
+//! [`processes::ProcessesParserFactory`] (`linux.processes`) its ps process lists.
 
 pub mod bodyfile;
 pub mod collector;
@@ -25,6 +26,7 @@ mod ini;
 pub mod journal;
 pub mod log;
 pub mod packages;
+pub mod processes;
 pub mod schedule;
 pub mod shell;
 mod text;
@@ -53,6 +55,7 @@ pub fn standard_parsers() -> Vec<Arc<dyn ArtifactParserFactory>> {
         Arc::new(containers::ContainersParserFactory::new()),
         Arc::new(collector::CollectorParserFactory::new()),
         Arc::new(bodyfile::BodyfileParserFactory::new()),
+        Arc::new(processes::ProcessesParserFactory::new()),
     ];
     #[cfg(feature = "journal")]
     parsers.push(Arc::new(journal::JournalParserFactory::new()));

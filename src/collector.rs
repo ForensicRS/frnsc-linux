@@ -121,6 +121,44 @@ impl Layout {
     }
 }
 
+/// Time zone names that mean UTC.
+const UTC_NAMES: [&str; 6] = ["UTC", "Etc/UTC", "UCT", "Etc/UCT", "Zulu", "Etc/Zulu"];
+/// Most bytes read from `date.txt`.
+const DATE_TXT_BYTES: u64 = 4096;
+
+/// The offset from UTC, in seconds, of the host that was collected: `Some(0)` only when the collection
+/// says UTC (the `Time zone:` line of `uac.log` names a UTC zone, or, when it has no such line,
+/// `live_response/system/date.txt` prints `UTC` or `+0000`); `None` for any other zone and for a
+/// collection that says nothing (a log time's own `+0000` is the time of the collector, not the host's zone).
+pub fn utc_offset_seconds(fs: &dyn FileSystem, layout: &Layout) -> Option<i32> {
+    let marker = layout.marker.as_ref()?;
+    if let Some(zone) = read_uac_log(fs, marker).ok().and_then(|log| log.timezone) {
+        let zone = zone.trim();
+        return UTC_NAMES
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(zone))
+            .then_some(0);
+    }
+    let dir = marker.as_str().rsplit_once('/').map_or("", |(d, _)| d);
+    let path = child(
+        if dir.is_empty() { "/" } else { dir },
+        "live_response/system/date.txt",
+    );
+    if !is_plain_file(fs, &path) {
+        return None;
+    }
+    let mut text = Vec::new();
+    fs.open(FPath::new(&path))
+        .ok()?
+        .take(DATE_TXT_BYTES)
+        .read_to_end(&mut text)
+        .ok()?;
+    String::from_utf8_lossy(&text)
+        .split_ascii_whitespace()
+        .any(|w| w == "UTC" || w == "+0000")
+        .then_some(0)
+}
+
 /// UAC extras by exact path under the UAC folder; the order is the order of preference.
 const UAC_EXTRAS: &[(Extra, &str)] = &[
     (Extra::Bodyfile, "bodyfile/bodyfile.txt"),
