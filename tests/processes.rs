@@ -252,6 +252,24 @@ fn the_pid_map_is_bounded() {
 }
 
 #[test]
+fn the_join_map_has_a_byte_budget() {
+    // A budget of one byte holds no pid at all: nothing is joined and one error counts the losses.
+    let items = run_with(
+        uac(UTC_LOG, &[(LSTART_FILE, LSTART), (ETIME_FILE, ETIME)]),
+        ProcessesParserFactory::new().with_max_join_bytes(1),
+    );
+    let rs = records(&items);
+    assert_eq!(rs.len(), 3);
+    assert!(rs.iter().all(|r| r.field("process.uptime").is_none()));
+    let errs = errors(&items);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].contains("byte"), "{errs:?}");
+    // The default budget joins them all.
+    let items = run(uac(UTC_LOG, &[(LSTART_FILE, LSTART), (ETIME_FILE, ETIME)]));
+    assert!(records(&items)[0].field("process.uptime").is_some());
+}
+
+#[test]
 fn hostile_commands_are_kept_and_flagged() {
     let mut body = b"    PID USER         ELAPSED COMMAND\n".to_vec();
     body.extend_from_slice(b"     1 root           05:41 /bin/\xff\xfe --x\n");

@@ -75,6 +75,11 @@ pub const MAX_USERS_PER_LINE: usize = 10_000;
 pub const MAX_HOLDERS_PER_INODE: usize = 64;
 /// Longest process name kept.
 const MAX_NAME: usize = 4096;
+/// Longest lsof USER word kept (the same cap `linux.processes` puts on a word).
+const MAX_USER: usize = 256;
+/// Most bytes the lsof holders map may hold (entries and their strings); past it a holder is counted
+/// in the "not joined" error.
+pub const MAX_JOIN_BYTES: usize = 64 * 1024 * 1024;
 /// Longest scope id kept.
 const MAX_SCOPE: usize = 64;
 
@@ -292,7 +297,9 @@ fn normal_proto(word: &str) -> String {
 
 /// The `users:((...),...)` list, from just after `users:(`.
 struct Users {
-    list: Vec<(u32, Option<String>, bool)>,
+    /// `(pid, name, suspect)`: `suspect` names the `bad_fields` entry of a name that is over
+    /// [`MAX_NAME`] (`program`, not kept) or holds a quote (`program_quote`, kept).
+    list: Vec<(u32, Option<String>, Option<&'static str>)>,
     cut: bool,
     bad: bool,
     rest: String,
@@ -347,8 +354,14 @@ fn parse_users(mut s: &str) -> Users {
             break;
         }
         // A quote in a name is how a hostile process imitates the end of a tuple: kept, but flagged.
-        let suspect = name.len() > MAX_NAME || name.contains('"');
         let too_long = name.len() > MAX_NAME;
+        let suspect = if too_long {
+            Some("program")
+        } else if name.contains('"') {
+            Some("program_quote")
+        } else {
+            None
+        };
         out.list
             .push((pid, (!too_long).then(|| name.to_string()), suspect));
         match r.strip_prefix(',') {
@@ -448,12 +461,12 @@ pub fn parse_ss_rows(line: &str, default_proto: &str) -> Result<SsLine, SocketEr
     let rows = users
         .list
         .into_iter()
-        .map(|(pid, name, too_long)| {
+        .map(|(pid, name, suspect)| {
             let mut row = base.clone();
             row.pid = Some(pid);
             row.program = name;
-            if too_long {
-                row.bad_fields.push("program");
+            if let Some(field) = suspect {
+                row.bad_fields.push(field);
             }
             if users.bad {
                 row.bad_fields.push("users");
@@ -542,6 +555,8 @@ pub fn parse_lsof_line(line: &str) -> Result<SocketRow, SocketError> {
     }
     match parse_u32(user) {
         Some(uid) => row.uid = Some(uid),
+        // A user name is at most 256 bytes on any system: a longer word is flagged, never cut.
+        None if user.len() > MAX_USER => row.bad_fields.push("user"),
         None => row.user = Some(user.to_string()),
     }
     Ok(row)
@@ -646,6 +661,7 @@ const LIMITS: Limits = Limits {
     max_line: MAX_LINE_BYTES,
     max_records: MAX_RECORDS,
     max_pids: MAX_KEYS,
+    max_join_bytes: MAX_JOIN_BYTES,
 };
 
 /// What a scan found, in file order.
@@ -964,6 +980,12 @@ impl SocketsParserFactory {
     }
 
     /// Lowers the most holders one inode keeps in the lsof join (default [`MAX_HOLDERS_PER_INODE`]).
+    /// Lowers the lsof holders map's byte budget (default [`MAX_JOIN_BYTES`]).
+    pub fn with_max_join_bytes(mut self, max: usize) -> Self {
+        self.limits.max_join_bytes = max.min(MAX_JOIN_BYTES);
+        self
+    }
+
     pub fn with_max_holders(mut self, max: usize) -> Self {
         self.max_holders = max.min(MAX_HOLDERS_PER_INODE);
         self
@@ -1124,6 +1146,7 @@ impl Run<'_> {
         let mut map = JoinMap::new();
         let mut lost = 0u64;
         let mut entries = 0usize;
+        let mut held = 0usize;
         for file in files {
             let reader = match self.fs.open(&file.path) {
                 Ok(r) => r,
@@ -1157,6 +1180,18 @@ impl Run<'_> {
                                 }
                                 continue;
                             }
+                            let cost = std::mem::size_of::<Holder>()
+                                + row.program.as_ref().map_or(0, String::len)
+                                + row.user.as_ref().map_or(0, String::len)
+                                + if holders.is_empty() { 64 } else { 0 };
+                            if held.saturating_add(cost) > limits.max_join_bytes {
+                                lost += 1;
+                                if holders.is_empty() {
+                                    map.remove(&inode);
+                                }
+                                continue;
+                            }
+                            held += cost;
                             entries += 1;
                             holders.push(Holder {
                                 pid,
@@ -1181,8 +1216,8 @@ impl Run<'_> {
             self.emit(Err(ForensicError::other(
                 PARSER_ID,
                 format!(
-                    "{lost} lsof row(s) past the {}-entry join map or the {}-holder cap of an inode were not joined",
-                    self.limits.max_pids, self.max_holders
+                    "{lost} lsof row(s) past the {}-entry join map, the {}-holder cap of an inode or the {}-byte join budget were not joined",
+                    self.limits.max_pids, self.max_holders, self.limits.max_join_bytes
                 ),
             )));
         }

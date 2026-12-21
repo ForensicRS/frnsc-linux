@@ -39,9 +39,10 @@
 //! The files of a collection are captured one after another, so the join by pid is across different
 //! instants: a pid that was reused between two captures can attach another process's parent, user or
 //! executable. `linux.processes.joined` marks every such field so a reader can weigh it. Worst-case memory of
-//! the join map is its pids (at most [`MAX_PIDS`] entries, a few dozen bytes each) plus the executable paths
-//! it holds, at most [`MAX_JOIN_VALUE`] bytes each and, being text of a file read to at most
-//! [`MAX_FILE_BYTES`], at most that much in all (512 MiB); a record also gets a copy of its pid's path.
+//! the join map is its pids (at most [`MAX_PIDS`] entries, each a `Join` of about 150-180 bytes) plus the
+//! strings they own (user name, start text, executable path; a path at most [`MAX_JOIN_VALUE`] bytes), all
+//! under one byte budget of [`MAX_JOIN_BYTES`] (64 MiB); a pid or value past it is not joined and is counted
+//! in the same error as the other losses. A record also gets a copy of its pid's path.
 
 use std::collections::HashMap;
 use std::io::{BufReader, Read};
@@ -61,9 +62,12 @@ pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// Most lines (records and errors) taken from one file.
 pub const MAX_RECORDS: u64 = 10_000_000;
 /// Most pids the join map holds.
-pub const MAX_PIDS: usize = 1_000_000;
+pub const MAX_PIDS: usize = 262_144;
 /// Longest value taken from a secondary file (a path is at most 4096 bytes on Linux).
 pub const MAX_JOIN_VALUE: usize = 4096;
+/// Most bytes the join map may hold: each pid's `Join` (about 150-180 bytes) plus the strings it
+/// owns (user name, start text, executable path). A value or pid past it is not joined and is counted.
+pub const MAX_JOIN_BYTES: usize = 64 * 1024 * 1024;
 /// Longest user, start or elapsed word kept from a row.
 const MAX_WORD: usize = 256;
 
@@ -508,6 +512,7 @@ pub(crate) struct Limits {
     pub max_line: usize,
     pub max_records: u64,
     pub max_pids: usize,
+    pub max_join_bytes: usize,
 }
 
 const LIMITS: Limits = Limits {
@@ -515,6 +520,7 @@ const LIMITS: Limits = Limits {
     max_line: MAX_LINE_BYTES,
     max_records: MAX_RECORDS,
     max_pids: MAX_PIDS,
+    max_join_bytes: MAX_JOIN_BYTES,
 };
 
 /// What a scan found, in file order.
@@ -729,6 +735,12 @@ impl ProcessesParserFactory {
         self
     }
 
+    /// Lowers the join map's byte budget (default [`MAX_JOIN_BYTES`]).
+    pub fn with_max_join_bytes(mut self, max: usize) -> Self {
+        self.limits.max_join_bytes = max.min(MAX_JOIN_BYTES);
+        self
+    }
+
     /// Lowers the join map's pid cap (default [`MAX_PIDS`]).
     pub fn with_max_pids(mut self, max: usize) -> Self {
         self.limits.max_pids = max.min(MAX_PIDS);
@@ -759,6 +771,31 @@ struct JoinLosses {
     map_full: u64,
     /// Values over [`MAX_JOIN_VALUE`] or cut at the line cap.
     too_long: u64,
+    /// Pids and values that did not fit in the byte budget ([`MAX_JOIN_BYTES`]).
+    over_budget: u64,
+    /// Bytes the join map holds so far (entries and their strings).
+    held: usize,
+}
+
+impl JoinLosses {
+    /// Takes `n` bytes from the budget; `false` (and a count) when they do not fit.
+    fn charge(&mut self, limits: &Limits, n: usize) -> bool {
+        match self.held.checked_add(n) {
+            Some(total) if total <= limits.max_join_bytes => {
+                self.held = total;
+                true
+            }
+            _ => {
+                self.over_budget += 1;
+                false
+            }
+        }
+    }
+
+    /// Takes a new pid's entry from the budget.
+    fn charge_entry(&mut self, limits: &Limits) -> bool {
+        self.charge(limits, std::mem::size_of::<Join>())
+    }
 }
 
 fn absorb_ps(
@@ -768,23 +805,39 @@ fn absorb_ps(
     from: usize,
     row: PsRow,
 ) {
-    if !map.contains_key(&row.pid) && map.len() >= limits.max_pids {
-        losses.map_full += 1;
-        return;
+    if !map.contains_key(&row.pid) {
+        if map.len() >= limits.max_pids {
+            losses.map_full += 1;
+            return;
+        }
+        if !losses.charge_entry(limits) {
+            return;
+        }
     }
     let join = map.entry(row.pid).or_default();
     if join.ppid.is_none() {
         join.ppid = row.ppid.map(|value| Sourced { value, from });
     }
     if join.user.is_none() {
-        join.user = row.user.map(|value| Sourced { value, from });
+        if let Some(user) = row.user {
+            let cost = match &user {
+                PsUser::Name(name) => name.len(),
+                PsUser::Id(_) => 0,
+            };
+            if losses.charge(limits, cost) {
+                join.user = Some(Sourced { value: user, from });
+            }
+        }
     }
     if join.start.is_none() {
         if let Some(l) = row.lstart {
-            join.start = Some(Sourced {
-                value: (l, row.start_raw.unwrap_or_default()),
-                from,
-            });
+            let raw = row.start_raw.unwrap_or_default();
+            if losses.charge(limits, raw.len()) {
+                join.start = Some(Sourced {
+                    value: (l, raw),
+                    from,
+                });
+            }
         }
     }
     if join.elapsed.is_none() {
@@ -803,12 +856,17 @@ fn absorb_exe(
         losses.too_long += 1;
         return;
     }
-    if !map.contains_key(&link.pid) && map.len() >= limits.max_pids {
-        losses.map_full += 1;
-        return;
+    if !map.contains_key(&link.pid) {
+        if map.len() >= limits.max_pids {
+            losses.map_full += 1;
+            return;
+        }
+        if !losses.charge_entry(limits) {
+            return;
+        }
     }
     let join = map.entry(link.pid).or_default();
-    if join.exe.is_none() {
+    if join.exe.is_none() && losses.charge(limits, link.path.len()) {
         join.exe = Some(link);
     }
 }
@@ -1094,11 +1152,15 @@ impl ArtifactParserFactory for ProcessesParserFactory {
                 .iter()
                 .map(|p| p.file_name().unwrap_or_default().to_string())
                 .collect();
-            if losses.map_full > 0 || losses.too_long > 0 {
+            if losses.map_full > 0 || losses.too_long > 0 || losses.over_budget > 0 {
                 let message = format!(
-                    "{} row(s) of pids past the {}-pid join map and {} value(s) over the size cap \
-                     were not joined",
-                    losses.map_full, limits.max_pids, losses.too_long
+                    "{} row(s) of pids past the {}-pid join map, {} value(s) over the size cap and \
+                     {} pid(s) or value(s) past the {}-byte join budget were not joined",
+                    losses.map_full,
+                    limits.max_pids,
+                    losses.too_long,
+                    losses.over_budget,
+                    limits.max_join_bytes
                 );
                 if out
                     .emit(Err(ForensicError::other(PARSER_ID, message)))
@@ -1423,6 +1485,7 @@ mod tests {
             max_line: 1 << 10,
             max_records: 1_000,
             max_pids: 10,
+            max_join_bytes: 1 << 20,
         }
     }
 

@@ -48,6 +48,7 @@ const LIMITS: Limits = Limits {
     max_line: MAX_LINE_BYTES,
     max_records: MAX_RECORDS,
     max_pids: 0,
+    max_join_bytes: 0,
 };
 
 /// The algorithm of a digest.
@@ -555,6 +556,7 @@ mod tests {
             max_line: 1 << 20,
             max_records: 1000,
             max_pids: 0,
+            max_join_bytes: 0,
         }
     }
 

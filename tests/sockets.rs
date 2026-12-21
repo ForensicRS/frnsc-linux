@@ -686,7 +686,7 @@ fn the_common_comm_imitating_a_tuple_end_does_not_set_the_pid() {
     // in the name is flagged. (A crafted name can still add a row to the list.)
     assert_eq!(r.pid, Some(7));
     assert_eq!(r.program.as_deref(), Some("x\",pid=1,fd=3)"));
-    assert!(r.bad_fields.contains(&"program"));
+    assert!(r.bad_fields.contains(&"program_quote"));
     // A list that never closes cleanly is flagged, not trusted.
     let r = parse_ss_line("tcp ESTAB 0 0 192.0.2.1:1 192.0.2.2:2 users:((\"x\",pid=1,fd=3)junk")
         .unwrap();
@@ -855,4 +855,39 @@ bad line\n";
     let items = run(uac(&[(TCP, HEADER_TCP), (LSOF, lsof)]));
     assert_eq!(records(&items).len(), 1);
     assert_eq!(errors(&items).len(), 1, "{:?}", errors(&items));
+}
+
+#[test]
+fn the_lsof_holders_map_has_a_byte_budget() {
+    let tcp = format!(
+        "{HEADER_TCP}{}",
+        tcp_row("0A0200C0:0050", "00000000:0000", "0A", 0, 18000)
+    );
+    let lsof = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n\
+w 1 33 4u IPv4 18000 0t0 TCP 192.0.2.10:80 (LISTEN)\n";
+    // A budget of one byte holds no holder: the row is not joined and one error counts it.
+    let items = run_with(
+        uac(&[(TCP, &tcp), (LSOF, lsof)]),
+        SocketsParserFactory::new().with_max_join_bytes(1),
+    );
+    let rs = records(&items);
+    assert_eq!(rs.len(), 1);
+    assert!(rs[0].field("process.pid").is_none());
+    let errs = errors(&items);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].contains("byte"), "{errs:?}");
+    // The default budget joins it.
+    let items = run(uac(&[(TCP, &tcp), (LSOF, lsof)]));
+    assert_eq!(records(&items)[0].field_as_u64("process.pid"), Some(1));
+}
+
+#[test]
+fn an_lsof_user_word_over_256_bytes_is_flagged_not_cut() {
+    let long = "u".repeat(300);
+    let line = format!("w 1 {long} 4u IPv4 18000 0t0 TCP 192.0.2.10:80 (LISTEN)");
+    let r = parse_lsof_line(&line).unwrap();
+    assert!(r.user.is_none() && r.uid.is_none());
+    assert!(r.bad_fields.contains(&"user"));
+    let ok = parse_lsof_line("w 1 www 4u IPv4 18000 0t0 TCP 192.0.2.10:80 (LISTEN)").unwrap();
+    assert_eq!(ok.user.as_deref(), Some("www"));
 }
