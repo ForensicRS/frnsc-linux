@@ -102,9 +102,86 @@ pub fn join_backslash_continuations(bytes: &[u8]) -> Vec<LogicalLine> {
     out
 }
 
+/// What [`read_line_capped`] read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LineRead {
+    /// The line was longer than the cap: `buf` holds its first `cap` bytes and the rest was skipped.
+    pub cut: bool,
+    /// Bytes taken from the reader for this line, the terminator and any skipped tail included.
+    pub consumed: u64,
+}
+
+/// Reads one line into `buf` (cleared first; the `\n` is not kept, a `\r` is left alone), keeping at
+/// most `cap` bytes of it: the rest of a longer line is read and dropped without being stored, so
+/// memory never grows past `cap`. `None` at end of input.
+pub(crate) fn read_line_capped<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<Option<LineRead>> {
+    use std::io::{BufRead, Read};
+    buf.clear();
+    let n = (&mut *reader).take(cap as u64 + 1).read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let mut consumed = n as u64;
+    let mut cut = false;
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    } else if buf.len() > cap {
+        buf.truncate(cap);
+        cut = true;
+        loop {
+            let available = reader.fill_buf()?;
+            if available.is_empty() {
+                break;
+            }
+            match available.iter().position(|b| *b == b'\n') {
+                Some(at) => {
+                    reader.consume(at + 1);
+                    consumed += at as u64 + 1;
+                    break;
+                }
+                None => {
+                    let len = available.len();
+                    reader.consume(len);
+                    consumed += len as u64;
+                }
+            }
+        }
+    }
+    Ok(Some(LineRead { cut, consumed }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_lines_keep_their_prefix_and_skip_the_rest() {
+        use std::io::BufReader;
+        let mut reader = BufReader::with_capacity(8, &b"abcdefghij\nxy\r\nlast"[..]);
+        let mut buf = Vec::new();
+        let first = read_line_capped(&mut reader, &mut buf, 4).unwrap().unwrap();
+        assert_eq!(
+            (first.cut, first.consumed, &buf[..]),
+            (true, 11, &b"abcd"[..])
+        );
+        let second = read_line_capped(&mut reader, &mut buf, 4).unwrap().unwrap();
+        assert_eq!(
+            (second.cut, second.consumed, &buf[..]),
+            (false, 4, &b"xy\r"[..])
+        );
+        let third = read_line_capped(&mut reader, &mut buf, 4).unwrap().unwrap();
+        assert_eq!(
+            (third.cut, third.consumed, &buf[..]),
+            (false, 4, &b"last"[..])
+        );
+        assert!(read_line_capped(&mut reader, &mut buf, 4)
+            .unwrap()
+            .is_none());
+    }
 
     #[test]
     fn empty_input_has_no_lines() {

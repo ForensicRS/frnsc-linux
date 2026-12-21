@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `linux.bodyfile` streams the mactime bodyfile of a collection (UAC's `bodyfile/bodyfile.txt`, found through
+  `collector::detect`) as one record per file: `file.path`, `file.inode`, `file.mode`, `file.uid`,
+  `file.gid`, `file.size`, the four times, `file.hash.md5` and `linux.bodyfile.line_number`. The name
+  is split from both ends so a `|` in it is kept; a `name -> target` suffix also sets
+  `linux.bodyfile.link_target`. Times `0`, `-1` and empty are unknown and the record's time is its
+  mtime, else ctime, else none. `bodyfile::parse_line` is the line parser. A line is cut at 16 MiB
+  (the record gets `linux.bodyfile.truncated`), the file is read to 512 MiB, and after 10,000,000
+  records the rest is counted in one trailing error. A column that does not parse is left out and
+  named in `linux.bodyfile.bad_fields`.
 - `collector::detect` finds a Linux collection in a filesystem (a folder, zip or chrooted view): a
   UAC collection (`uac.log` beside `[root]`) or a generic Linux root (`etc/os-release`, or
   `etc/passwd` and `var`), at the root or up to three levels down, reading at most 2,000
