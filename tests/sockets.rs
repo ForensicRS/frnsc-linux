@@ -899,3 +899,21 @@ fn an_lsof_user_word_over_256_bytes_is_flagged_not_cut() {
     let ok = parse_lsof_line("w 1 www 4u IPv4 18000 0t0 TCP 192.0.2.10:80 (LISTEN)").unwrap();
     assert_eq!(ok.user.as_deref(), Some("www"));
 }
+
+#[test]
+fn an_lsof_node_word_that_is_not_a_known_protocol_is_not_an_internet_socket() {
+    let huge = "T".repeat(1 << 20);
+    let line = format!("w 1 33 4u IPv4 18000 0t0 {huge} 192.0.2.10:80 (LISTEN)");
+    assert_eq!(parse_lsof_line(&line), Err(SocketError::NotInternet));
+    // Through the parser: no record and no error, and the file goes on.
+    let lsof = format!(
+        "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n{line}\nw 2 33 4u IPv4 18001 0t0 TCP 192.0.2.10:81 (LISTEN)\n"
+    );
+    let items = run(uac(&[(LSOF, &lsof)]));
+    assert_eq!(records(&items).len(), 1, "{:?}", errors(&items));
+    assert!(errors(&items).is_empty());
+    for known in ["TCP", "UDP", "UDPLITE", "SCTP", "DCCP", "RAW"] {
+        let l = format!("w 1 33 4u IPv4 18000 0t0 {known} 192.0.2.10:80");
+        assert_eq!(parse_lsof_line(&l).unwrap().proto, known.to_lowercase());
+    }
+}

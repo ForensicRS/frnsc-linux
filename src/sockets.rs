@@ -46,8 +46,11 @@
 //! Files are streamed: at most [`MAX_FILE_BYTES`] are read, a line is kept to [`MAX_LINE_BYTES`] (a longer
 //! one is cut and its records have `linux.sockets.truncated`), a line gives at most
 //! [`MAX_USERS_PER_LINE`] records (`linux.sockets.users_cut`), a process name over 4096 bytes is dropped
-//! and named in `linux.sockets.bad_fields`, and after [`MAX_RECORDS`] records (or lines) in a file the rest
-//! is only counted, in one trailing error. The lsof-by-inode map holds at most [`MAX_KEYS`] entries.
+//! and named in `linux.sockets.bad_fields` (`program`; a name holding a quote is kept and flagged
+//! `program_quote`; an lsof USER word over 256 bytes is dropped and flagged `user`), and after [`MAX_RECORDS`] records (or lines) in a file the rest
+//! is only counted, in one trailing error. The lsof-by-inode map holds at most [`MAX_KEYS`] entries and about
+//! [`MAX_JOIN_BYTES`] bytes (an estimate of its entries and strings; the hash table's own overhead is not
+//! charged, so its peak can reach about twice that).
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -489,6 +492,11 @@ pub fn parse_ss_line(line: &str) -> Result<SocketRow, SocketError> {
         .ok_or(SocketError::TooFewColumns { found: 0, need: 6 })
 }
 
+/// The NODE words lsof prints for an internet file (IPv4/IPv6 TYPE).
+const LSOF_PROTOCOLS: [&str; 9] = [
+    "TCP", "UDP", "UDPLITE", "SCTP", "DCCP", "RAW", "ICMP", "ICMPV6", "IGMP",
+];
+
 /// Parses one row of `lsof -nPli`.
 pub fn parse_lsof_line(line: &str) -> Result<SocketRow, SocketError> {
     let mut rest = line;
@@ -504,8 +512,13 @@ pub fn parse_lsof_line(line: &str) -> Result<SocketRow, SocketError> {
     if !matches!(kind, "IPv4" | "IPv6") {
         return Err(SocketError::NotInternet);
     }
-    if node.is_empty() || !node.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    if node.is_empty() {
         return Err(SocketError::NotLsofLine);
+    }
+    // Only the protocols lsof prints for internet files; any other word (a hostile one can be
+    // megabytes long and would be copied into every dedup key) is not an internet socket.
+    if !LSOF_PROTOCOLS.contains(&node) {
+        return Err(SocketError::NotInternet);
     }
     let mut name = rest.trim();
     if name.is_empty() {
@@ -979,13 +992,13 @@ impl SocketsParserFactory {
         self
     }
 
-    /// Lowers the most holders one inode keeps in the lsof join (default [`MAX_HOLDERS_PER_INODE`]).
     /// Lowers the lsof holders map's byte budget (default [`MAX_JOIN_BYTES`]).
     pub fn with_max_join_bytes(mut self, max: usize) -> Self {
         self.limits.max_join_bytes = max.min(MAX_JOIN_BYTES);
         self
     }
 
+    /// Lowers the most holders one inode keeps in the lsof join (default [`MAX_HOLDERS_PER_INODE`]).
     pub fn with_max_holders(mut self, max: usize) -> Self {
         self.max_holders = max.min(MAX_HOLDERS_PER_INODE);
         self

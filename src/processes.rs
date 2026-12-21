@@ -41,7 +41,8 @@
 //! executable. `linux.processes.joined` marks every such field so a reader can weigh it. Worst-case memory of
 //! the join map is its pids (at most [`MAX_PIDS`] entries, each a `Join` of about 150-180 bytes) plus the
 //! strings they own (user name, start text, executable path; a path at most [`MAX_JOIN_VALUE`] bytes), all
-//! under one byte budget of [`MAX_JOIN_BYTES`] (64 MiB); a pid or value past it is not joined and is counted
+//! under one byte budget of about [`MAX_JOIN_BYTES`] (64 MiB; an estimate of the entries and strings, the hash
+//! table's own overhead is not charged, so the peak can reach about twice that); a pid or value past it is not joined and is counted
 //! in the same error as the other losses. A record also gets a copy of its pid's path.
 
 use std::collections::HashMap;
