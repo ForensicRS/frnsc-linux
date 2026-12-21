@@ -661,7 +661,7 @@ fn identical_tuples_with_different_inodes_are_two_sockets() {
     assert_eq!(rs.len(), 2, "{:?}", errors(&items));
     assert_eq!(rs[0].field_as_u64("linux.sockets.inode"), Some(111));
     assert_eq!(rs[1].field_as_u64("linux.sockets.inode"), Some(222));
-    // The same socket (same inode) in two files of the same list is still one.
+    // The same socket (same inode) repeated within one file is still one.
     let twice = format!(
         "{tcp}{}",
         tcp_row("0A0200C0:1F90", "00000000:0000", "0A", 0, 111)
@@ -677,12 +677,13 @@ fn identical_tuples_with_different_inodes_are_two_sockets() {
 }
 
 #[test]
-fn a_comm_that_imitates_the_end_of_a_tuple_does_not_spoof_a_pid() {
+fn the_common_comm_imitating_a_tuple_end_does_not_set_the_pid() {
     let r = parse_ss_line(
         "tcp ESTAB 0 0 192.0.2.1:1 192.0.2.2:2 users:((\"x\",pid=1,fd=3)\",pid=7,fd=3))",
     )
     .unwrap();
-    // The tuple that closes the list is the real one; the quote in the name is flagged.
+    // The common imitation is handled: the tuple that closes the list is the real one and the quote
+    // in the name is flagged. (A crafted name can still add a row to the list.)
     assert_eq!(r.pid, Some(7));
     assert_eq!(r.program.as_deref(), Some("x\",pid=1,fd=3)"));
     assert!(r.bad_fields.contains(&"program"));

@@ -209,3 +209,51 @@ fn real_uac_hash_lists_parse_without_errors() {
     assert!(errors(&items).is_empty());
     assert!(rs.iter().all(|r| r.field(TIMESTAMP).is_none()));
 }
+
+const SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[test]
+fn a_sha256_line_a_gnu_escaped_line_and_a_tab_in_a_path_go_through_the_parser() {
+    let body = format!(
+        "{SHA256}  /usr/bin/x\n\\{MD5}  /tmp/a\\nb\\\\c\\rd\n{MD5}  /tmp/tab\tname\n{}  /bin/big\n",
+        "0".repeat(128)
+    );
+    let items = run(uac(&[(EXE_MD5, body.into_bytes())]));
+    let rs = records(&items);
+    assert_eq!(rs.len(), 3, "{items:?}");
+    assert_eq!(rs[0].field_as_str("file.hash.sha256"), Some(SHA256));
+    assert_eq!(rs[1].field_as_str(FILE_PATH), Some("/tmp/a\nb\\c\rd"));
+    assert_eq!(rs[2].field_as_str(FILE_PATH), Some("/tmp/tab\tname"));
+    // SHA-512 (128 hex digits) is unsupported: one error, the file goes on.
+    assert_eq!(errors(&items).len(), 1);
+}
+
+#[test]
+fn the_hash_lists_and_the_bodyfile_spell_an_md5_the_same_way() {
+    use frnsc_linux::bodyfile::BodyfileParserFactory;
+    let upper = MD5.to_uppercase();
+    let hashes = run(uac(&[(EXE_MD5, format!("{upper}  /bin/x\n").into_bytes())]));
+    let vfs = uac(&[(
+        "bodyfile/bodyfile.txt",
+        format!("{upper}|/bin/x|1|-rw-r--r--|0|0|1|1|2|3|4\n").into_bytes(),
+    )]);
+    let sources = TriageSources::builder()
+        .vfs(Arc::new(vfs))
+        .acquisition(Acquisition::ImageRead)
+        .build();
+    let triage = TriageContext::new("TEST-HOST", "default");
+    let cancellation = CancellationToken::new();
+    let ctx = ParseContext::new(&sources, &triage, &cancellation);
+    let body = BodyfileParserFactory::new();
+    let body_items = collect_run(body.open(&ctx).unwrap()).unwrap();
+    let a = records(&hashes)[0]
+        .field_as_str("file.hash.md5")
+        .unwrap()
+        .to_string();
+    let b = records(&body_items)[0]
+        .field_as_str("file.hash.md5")
+        .unwrap()
+        .to_string();
+    assert_eq!(a, MD5);
+    assert_eq!(a, b);
+}

@@ -77,6 +77,7 @@ impl std::fmt::Display for BodyfileError {
 impl std::error::Error for BodyfileError {}
 
 /// One bodyfile line.
+///
 /// A column that holds something but not a value of its type is left out and named in
 /// [`Self::bad_fields`]: that list is the only signal of it (a junk mtime beside a valid ctime moves
 /// [`Self::time`] to the ctime).

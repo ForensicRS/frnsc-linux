@@ -8,8 +8,9 @@
 //! spaces) or `<hex digest> *<path>` (binary mode). The algorithm is taken from the digest length (32
 //! hex digits MD5, 40 SHA-1, 64 SHA-256), not from the file name; any other length, or a digit that
 //! is not hex, is a bad line. Hex is lowercased. A path keeps its spaces; it ends at the end of the
-//! line, so it cannot hold a newline. GNU's escaped form (a leading `\\`, then `\\\\` and `\\n` in the
-//! name) is decoded; any other escape is a bad line. `-` (a hash of standard input) is not a file and
+//! line, so it cannot hold a newline. GNU's escaped form (a leading `\\`, then `\\\\`, `\\n` and `\\r` in the
+//! name) is decoded; any other escape is a bad line. SHA-512 lists (128 hex digits) are not supported: such a
+//! line is a bad line. `-` (a hash of standard input) is not a file and
 //! is a bad line too.
 //!
 //! One record per line: nothing is merged across the MD5 and SHA-1 lists (a path seen in both is two
@@ -90,7 +91,7 @@ pub enum HashLineError {
     NoSeparator,
     /// The path is empty or `-` (standard input).
     NoPath,
-    /// An escaped name (leading backslash) with an escape other than `\\\\` or `\\n`.
+    /// An escaped name (leading backslash) with an escape other than `\\\\`, `\\n` or `\\r`.
     BadEscape,
     /// The line was cut at the line cap and what was left is not a whole record; the bytes kept.
     LineTooLong { kept: usize },
@@ -163,6 +164,8 @@ fn unescape(name: &str) -> Result<String, HashLineError> {
         match chars.next() {
             Some('\\') => out.push('\\'),
             Some('n') => out.push('\n'),
+            // coreutils 9.x also escapes a carriage return.
+            Some('r') => out.push('\r'),
             _ => return Err(HashLineError::BadEscape),
         }
     }
@@ -540,6 +543,8 @@ mod tests {
             parse_hash_line(&format!("\\{MD5}  /a\\")),
             Err(HashLineError::BadEscape)
         );
+        // coreutils 9.x escapes a carriage return too.
+        assert_eq!(ok(&format!("\\{MD5}  /a\\rb")).2, "/a\rb");
         // Without the leading backslash a backslash is just a character.
         assert_eq!(ok(&format!("{MD5}  /a\\nb")).2, "/a\\nb");
     }

@@ -38,10 +38,10 @@
 //!
 //! The files of a collection are captured one after another, so the join by pid is across different
 //! instants: a pid that was reused between two captures can attach another process's parent, user or
-//! executable. ¨linux.processes.joined¨ marks every such field so a reader can weigh it. Worst-case memory of
-//! the join map is its pids (at most [¨MAX_PIDS¨] entries, a few dozen bytes each) plus the executable paths
-//! it holds, at most [¨MAX_JOIN_VALUE¨] bytes each and, being text of a file read to at most
-//! [¨MAX_FILE_BYTES¨], at most that much in all (512 MiB); a record also gets a copy of its pid's path.
+//! executable. `linux.processes.joined` marks every such field so a reader can weigh it. Worst-case memory of
+//! the join map is its pids (at most [`MAX_PIDS`] entries, a few dozen bytes each) plus the executable paths
+//! it holds, at most [`MAX_JOIN_VALUE`] bytes each and, being text of a file read to at most
+//! [`MAX_FILE_BYTES`], at most that much in all (512 MiB); a record also gets a copy of its pid's path.
 
 use std::collections::HashMap;
 use std::io::{BufReader, Read};
@@ -937,7 +937,7 @@ fn is_header_error(error: &PsError) -> bool {
     )
 }
 
-/// Reads the head of a ps file: ¨None¨ when it has a usable header and a first line to go on, else the
+/// Reads the head of a ps file: `None` when it has a usable header and a first line to go on, else the
 /// error that says why it cannot be the primary.
 fn probe(fs: &dyn FileSystem, path: &FPath, limits: &Limits) -> Option<ForensicError> {
     let file = match fs.open(path) {

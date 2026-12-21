@@ -1006,7 +1006,10 @@ impl Run<'_> {
         let reader = match self.fs.open(&file.path) {
             Ok(r) => r,
             Err(e) => {
-                self.emit(Err(e.with_path(file.path.clone())));
+                // Reported once: the lsof fallback pass passes `report: false` after the join pass said it.
+                if report {
+                    self.emit(Err(e.with_path(file.path.clone())));
+                }
                 return;
             }
         };
