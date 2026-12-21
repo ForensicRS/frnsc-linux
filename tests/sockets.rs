@@ -585,6 +585,7 @@ fn it_is_registered_with_the_standard_parsers() {
 #[test]
 fn real_uac_socket_lists_parse_without_errors() {
     let Ok(root) = std::env::var("FRNSC_LINUX_UAC_SAMPLE") else {
+        eprintln!("skipped: FRNSC_LINUX_UAC_SAMPLE unset");
         return;
     };
     let dir = std::path::Path::new(&root).join("live_response/network");
@@ -639,4 +640,218 @@ fn real_uac_socket_lists_parse_without_errors() {
         keys.len()
     );
     assert!(!rs.is_empty());
+}
+
+const HEADER_TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+
+fn tcp_row(local: &str, remote: &str, state: &str, uid: u32, inode: u64) -> String {
+    format!("   0: {local} {remote} {state} 00000000:00000000 00:00000000 00000000 {uid:5}        0 {inode} 1 ffff 100 0 0 10 0\n")
+}
+
+#[test]
+fn identical_tuples_with_different_inodes_are_two_sockets() {
+    // SO_REUSEPORT: two listeners, same address, no holder known.
+    let tcp = format!(
+        "{HEADER_TCP}{}{}",
+        tcp_row("0A0200C0:1F90", "00000000:0000", "0A", 0, 111),
+        tcp_row("0A0200C0:1F90", "00000000:0000", "0A", 0, 222)
+    );
+    let items = run(uac(&[(TCP, &tcp)]));
+    let rs = records(&items);
+    assert_eq!(rs.len(), 2, "{:?}", errors(&items));
+    assert_eq!(rs[0].field_as_u64("linux.sockets.inode"), Some(111));
+    assert_eq!(rs[1].field_as_u64("linux.sockets.inode"), Some(222));
+    // The same socket (same inode) in two files of the same list is still one.
+    let twice = format!(
+        "{tcp}{}",
+        tcp_row("0A0200C0:1F90", "00000000:0000", "0A", 0, 111)
+    );
+    assert_eq!(records(&run(uac(&[(TCP, &twice)]))).len(), 2);
+    // ss -e rows carry ino: and the same socket across ss files dedups.
+    let anp = "tcp LISTEN 0 128 192.0.2.10:22 0.0.0.0:* users:((\"sshd\",pid=1,fd=3)) ino:15\n";
+    let tanp = "LISTEN 0 128 192.0.2.10:22 0.0.0.0:* users:((\"sshd\",pid=1,fd=3)) ino:15\n";
+    assert_eq!(
+        records(&run(uac(&[(SS_ANP, anp), (SS_TANP, tanp)]))).len(),
+        1
+    );
+}
+
+#[test]
+fn a_comm_that_imitates_the_end_of_a_tuple_does_not_spoof_a_pid() {
+    let r = parse_ss_line(
+        "tcp ESTAB 0 0 192.0.2.1:1 192.0.2.2:2 users:((\"x\",pid=1,fd=3)\",pid=7,fd=3))",
+    )
+    .unwrap();
+    // The tuple that closes the list is the real one; the quote in the name is flagged.
+    assert_eq!(r.pid, Some(7));
+    assert_eq!(r.program.as_deref(), Some("x\",pid=1,fd=3)"));
+    assert!(r.bad_fields.contains(&"program"));
+    // A list that never closes cleanly is flagged, not trusted.
+    let r = parse_ss_line("tcp ESTAB 0 0 192.0.2.1:1 192.0.2.2:2 users:((\"x\",pid=1,fd=3)junk")
+        .unwrap();
+    assert!(r.bad_fields.contains(&"users"));
+}
+
+#[test]
+fn hex_fields_are_strict() {
+    for bad in [
+        "   0: 0A0200C0:+123 00000000:0000 0A 0:0 0:0 0 0 0 1",
+        "   0: 0A0200C0:0016 00000000:0000 +A 0:0 0:0 0 0 0 1",
+        "   0: +A0200C0:0016 00000000:0000 0A 0:0 0:0 0 0 0 1",
+    ] {
+        assert!(parse_proc_net_line("tcp", bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn v4_mapped_addresses_are_flagged_and_kept_as_printed() {
+    let ss = "tcp ESTAB 0 0 [::ffff:192.0.2.1]:22 [::ffff:198.51.100.2]:4000\n\
+tcp ESTAB 0 0 [2001:db8::1]:22 198.51.100.2:4000\n";
+    let items = run(uac(&[(SS_ANP, ss)]));
+    let rs = records(&items);
+    assert_eq!(rs.len(), 2);
+    assert_eq!(rs[0].field_as_bool("linux.sockets.v4_mapped"), Some(true));
+    assert_eq!(
+        ip_field(rs[0], SOURCE_IP).as_deref(),
+        Some("::ffff:192.0.2.1")
+    );
+    assert!(rs[1].field("linux.sockets.v4_mapped").is_none());
+    // /proc/net/tcp6: ::ffff:192.0.2.10 is mapped; the same tail with a non-zero middle word is not.
+    let tcp6 = format!(
+        "{HEADER_TCP}{}{}",
+        tcp_row(
+            "0000000000000000FFFF00000A0200C0:0016",
+            "00000000000000000000000000000000:0000",
+            "0A",
+            0,
+            5
+        ),
+        tcp_row(
+            "0000000001000000FFFF00000A0200C0:0017",
+            "00000000000000000000000000000000:0000",
+            "0A",
+            0,
+            6
+        )
+    );
+    let items = run(uac(&[(TCP6, &tcp6)]));
+    let rs = records(&items);
+    assert_eq!(rs.len(), 2, "{:?}", errors(&items));
+    assert_eq!(rs[0].field_as_bool("linux.sockets.v4_mapped"), Some(true));
+    assert!(rs[1].field("linux.sockets.v4_mapped").is_none());
+}
+
+#[test]
+fn ports_zero_and_out_of_range() {
+    assert_eq!(
+        parse_ss_line("tcp LISTEN 0 0 192.0.2.1:0 0.0.0.0:*")
+            .unwrap()
+            .local
+            .port,
+        Some(0)
+    );
+    assert!(matches!(
+        parse_ss_line("tcp LISTEN 0 0 192.0.2.1:70000 0.0.0.0:*"),
+        Err(SocketError::BadEndpoint(_))
+    ));
+    assert!(matches!(
+        parse_lsof_line("x 1 0 3u IPv4 5 0t0 TCP 192.0.2.1:65536 (LISTEN)"),
+        Err(SocketError::BadEndpoint(_))
+    ));
+    let row = "   0: 0A0200C0:0000 00000000:0000 0A 0:0 0:0 0 0 0 1";
+    assert_eq!(parse_proc_net_line("tcp", row).unwrap().local.port, Some(0));
+}
+
+#[test]
+fn an_lsof_device_that_is_not_an_inode_is_flagged() {
+    let r = parse_lsof_line("sshd 812 0 3u IPv4 0xffff8b82 0t0 TCP *:22 (LISTEN)").unwrap();
+    assert_eq!(r.inode, None);
+    assert!(r.bad_fields.contains(&"inode"));
+    let ok = parse_lsof_line("sshd 812 0 3u IPv4 15003 0t0 TCP *:22 (LISTEN)").unwrap();
+    assert!(ok.bad_fields.is_empty());
+}
+
+#[test]
+fn an_ss_file_without_netid_or_transport_flags_has_no_transport() {
+    let anp = "State Recv-Q Send-Q Local Address:Port Peer Address:Port\n\
+LISTEN 0 128 192.0.2.10:22 0.0.0.0:*\n";
+    let tanp = "State Recv-Q Send-Q Local Address:Port Peer Address:Port\n\
+LISTEN 0 128 192.0.2.10:22 0.0.0.0:*\n";
+    let items = run(uac(&[(SS_ANP, anp), (SS_TANP, tanp)]));
+    let rs = records(&items);
+    // -anp says nothing about the transport; -tanp says tcp: they are not the same socket row.
+    assert_eq!(rs.len(), 2);
+    assert!(rs[0].field(NETWORK_TRANSPORT).is_none());
+    assert_eq!(rs[1].field_as_str(NETWORK_TRANSPORT), Some("tcp"));
+}
+
+#[test]
+fn the_holders_of_one_inode_are_capped_and_the_loss_is_counted() {
+    let tcp = format!(
+        "{HEADER_TCP}{}",
+        tcp_row("0A0200C0:0050", "00000000:0000", "0A", 0, 18000)
+    );
+    let mut lsof = String::from("COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n");
+    for pid in 1..=6 {
+        lsof.push_str(&format!(
+            "w {pid} 33 4u IPv4 18000 0t0 TCP 192.0.2.10:80 (LISTEN)\n"
+        ));
+    }
+    let items = run_with(
+        uac(&[(TCP, &tcp), (LSOF, &lsof)]),
+        SocketsParserFactory::new().with_max_holders(2),
+    );
+    let rs = records(&items);
+    assert_eq!(rs.len(), 2);
+    let errs = errors(&items);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].contains("4 lsof row(s)"), "{}", errs[0]);
+}
+
+#[test]
+fn the_record_cap_is_checked_before_a_joined_row_is_expanded() {
+    // Two /proc/net rows share an inode with three holders: six rows, a cap of five.
+    let tcp = format!(
+        "{HEADER_TCP}{}{}",
+        tcp_row("0A0200C0:0050", "00000000:0000", "0A", 0, 18000),
+        tcp_row("0A0200C0:0051", "00000000:0000", "0A", 0, 18000)
+    );
+    let mut lsof = String::from("COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n");
+    for pid in 1..=3 {
+        lsof.push_str(&format!(
+            "w {pid} 33 4u IPv4 18000 0t0 TCP 192.0.2.10:80 (LISTEN)\n"
+        ));
+    }
+    lsof.push_str("w 9 33 4u IPv4 18001 0t0 TCP 192.0.2.10:81 (LISTEN)\n");
+    let items = run_with(
+        uac(&[(TCP, &tcp), (LSOF, &lsof)]),
+        SocketsParserFactory::new().with_max_records(5),
+    );
+    assert_eq!(records(&items).len(), 5);
+    let errs = errors(&items);
+    assert!(
+        errs.iter().any(|e| e.contains("1 line(s) or record(s)")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn lsof_errors_are_reported_once_whether_it_joins_or_is_the_base() {
+    let lsof = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n\
+sshd 812 0 3u IPv4 15003 0t0 TCP *:22 (LISTEN)\n\
+bad line\n";
+    // /proc/net is the base: the lsof parse error is still reported.
+    let tcp = format!(
+        "{HEADER_TCP}{}",
+        tcp_row("0A0200C0:0016", "00000000:0000", "0A", 0, 15003)
+    );
+    let items = run(uac(&[(TCP, &tcp), (LSOF, lsof)]));
+    assert_eq!(records(&items).len(), 1);
+    let errs = errors(&items);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].contains("line 3"), "{}", errs[0]);
+    // /proc/net has nothing: lsof becomes the base and its error is not repeated.
+    let items = run(uac(&[(TCP, HEADER_TCP), (LSOF, lsof)]));
+    assert_eq!(records(&items).len(), 1);
+    assert_eq!(errors(&items).len(), 1, "{:?}", errors(&items));
 }

@@ -9,18 +9,20 @@
 //!   unknown). Addresses are `192.0.2.1:22`, `[2001:db8::1]:22`, `[::ffff:192.0.2.1]:22`, `*:80`,
 //!   `192.0.2.53%lo:53` (scope id) and `[fe80::1]%eth0:546`. A peer of `*`, `*:*`, `0.0.0.0:*` or
 //!   `[::]:*` means no remote. The process column is `users:(("name",pid=1,fd=2),("name",pid=3,fd=2))`:
-//!   one record per pid. Unix, netlink, packet and vsock rows are not internet sockets and are skipped, as
+//!   one record per pid. Unix, netlink, packet and vsock rows are not internet sockets and are skipped
+//!   without an error and without a count (nothing in the output says how many), as
 //!   are the header and the `bpf filter` continuation lines.
 //! * `lsof -nPli`: `COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME [(STATE)]`. `-l` makes USER a
 //!   number (`user.id`); a name is `user.name`. DEVICE is the socket inode. `lsof` cuts COMMAND to nine
 //!   characters, so `process.name` from this file can be short.
 //! * `/proc/net/{tcp,tcp6,udp,udp6}`: little-endian hex words (an IPv4 address is one word, an IPv6 address
 //!   four), a big-endian hex port, a hex state (`0A` LISTEN, `01` ESTABLISHED, `07` closed or, for UDP,
-//!   unconnected), decimal uid and inode (0 is no inode).
+//!   unconnected), decimal uid and inode (0 is no inode). The word layout assumes the capture host was
+//!   little-endian (as x86 and arm64 Linux are); a dump from a big-endian host would show wrong addresses.
 //!
 //! States are normalised to `ESTABLISHED`, `LISTEN`, `UNCONN`, `SYN_SENT`, `SYN_RECV`, `FIN_WAIT1`,
 //! `FIN_WAIT2`, `TIME_WAIT`, `CLOSE`, `CLOSE_WAIT`, `LAST_ACK`, `CLOSING`, `NEW_SYN_RECV`; a socket
-//! `lsof` prints without a state (UDP) has none. A v4-mapped IPv6 address is kept as the IPv6 address ss printed.
+//! `lsof` prints without a state (UDP) has none. A v4-mapped IPv6 address is kept as printed and the record has `linux.sockets.v4_mapped` so a reader can unmap it.
 //!
 //! # Which file is read
 //!
@@ -29,7 +31,9 @@
 //! `process.name` (and a missing user) by socket inode (`linux.sockets.joined` names each field taken from
 //! `lsof`; one record per pid that holds the socket). If the `/proc/net` dumps give nothing either, the
 //! `lsof` rows are the base. The files of a collection are captured one after another, so a join across
-//! them can attach a process that no longer owned the socket. A socket seen twice (the same protocol,
+//! them can attach a process that no longer owned the socket. An inode keeps at most [`MAX_HOLDERS_PER_INODE`]
+//! holders; the rest are counted in one error. The lsof files are read once for the join (their problems are
+//! reported then) and, only if the `/proc/net` dumps gave nothing, once more as the base (not reported again). A socket seen twice (the same protocol,
 //! addresses and pid, in the same or another file) is emitted once, through a set of at most [`MAX_KEYS`]
 //! keys; past it a record is still emitted and flagged `linux.sockets.undeduped`, and one error counts them.
 //!
@@ -67,6 +71,8 @@ pub const MAX_RECORDS: u64 = 10_000_000;
 pub const MAX_KEYS: usize = 500_000;
 /// Most records one `ss` line gives (one per pid in its `users:` list).
 pub const MAX_USERS_PER_LINE: usize = 10_000;
+/// Most pids one socket inode keeps in the lsof join; a record is made for each.
+pub const MAX_HOLDERS_PER_INODE: usize = 64;
 /// Longest process name kept.
 const MAX_NAME: usize = 4096;
 /// Longest scope id kept.
@@ -123,6 +129,7 @@ impl std::fmt::Display for SocketError {
 impl std::error::Error for SocketError {}
 
 /// One end of a socket. `ip` is `None` for `*` (any address, or no remote), `port` is `None` for `*`.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Endpoint {
     pub ip: Option<IpAddr>,
@@ -152,6 +159,7 @@ pub struct SocketRow {
 }
 
 /// What one `ss` line gives.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SsLine {
     /// One row per pid of the `users:` list (one row when it has none).
@@ -290,6 +298,33 @@ struct Users {
     rest: String,
 }
 
+/// One `("name",pid=N,fd=M)` tuple at the start of `s`: the name, the pid and what follows the closing
+/// parenthesis. A name may hold `",pid=`, so a split is accepted only when what follows is the next tuple
+/// or the end of the list; the first split that is accepted wins (at most 16 are tried).
+fn parse_tuple(s: &str) -> Option<(&str, u32, &str)> {
+    let after = s.strip_prefix("(\"")?;
+    for (end, _) in after.match_indices("\",pid=").take(16) {
+        let name = after.get(..end)?;
+        let r = after.get(end + 6..)?;
+        let digits = r.bytes().take_while(u8::is_ascii_digit).count();
+        let Some(pid) = r.get(..digits).and_then(parse_u32) else {
+            continue;
+        };
+        let mut r = r.get(digits..).unwrap_or("");
+        if let Some(fd) = r.strip_prefix(",fd=") {
+            let n = fd.bytes().take_while(u8::is_ascii_digit).count();
+            r = fd.get(n..).unwrap_or("");
+        }
+        let Some(r) = r.strip_prefix(')') else {
+            continue;
+        };
+        if r.is_empty() || r.starts_with(",(\"") || r.starts_with(')') {
+            return Some((name, pid, r));
+        }
+    }
+    None
+}
+
 fn parse_users(mut s: &str) -> Users {
     let mut out = Users {
         list: Vec::new(),
@@ -303,27 +338,7 @@ fn parse_users(mut s: &str) -> Users {
             s = after;
             break;
         }
-        let Some(after) = s.strip_prefix("(\"") else {
-            out.bad = true;
-            break;
-        };
-        let Some(end) = after.find("\",pid=") else {
-            out.bad = true;
-            break;
-        };
-        let name = after.get(..end).unwrap_or("");
-        let r = after.get(end + 6..).unwrap_or("");
-        let digits = r.bytes().take_while(u8::is_ascii_digit).count();
-        let Some(pid) = r.get(..digits).and_then(parse_u32) else {
-            out.bad = true;
-            break;
-        };
-        let mut r = r.get(digits..).unwrap_or("");
-        if let Some(fd) = r.strip_prefix(",fd=") {
-            let n = fd.bytes().take_while(u8::is_ascii_digit).count();
-            r = fd.get(n..).unwrap_or("");
-        }
-        let Some(r) = r.strip_prefix(')') else {
+        let Some((name, pid, r)) = parse_tuple(s) else {
             out.bad = true;
             break;
         };
@@ -331,9 +346,11 @@ fn parse_users(mut s: &str) -> Users {
             out.cut = true;
             break;
         }
+        // A quote in a name is how a hostile process imitates the end of a tuple: kept, but flagged.
+        let suspect = name.len() > MAX_NAME || name.contains('"');
         let too_long = name.len() > MAX_NAME;
         out.list
-            .push((pid, (!too_long).then(|| name.to_string()), too_long));
+            .push((pid, (!too_long).then(|| name.to_string()), suspect));
         match r.strip_prefix(',') {
             Some(more) => s = more,
             None => {
@@ -515,6 +532,9 @@ pub fn parse_lsof_line(line: &str) -> Result<SocketRow, SocketError> {
         inode: parse_decimal_u64(device),
         ..SocketRow::default()
     };
+    if row.inode.is_none() {
+        row.bad_fields.push("inode");
+    }
     if command.len() > MAX_NAME {
         row.bad_fields.push("program");
     } else {
@@ -562,7 +582,7 @@ fn hex_word_ip(word: &str) -> Option<IpAddr> {
 fn hex_endpoint(text: &str) -> Result<Endpoint, SocketError> {
     let (addr, port) = text.split_once(':').ok_or(SocketError::BadHex)?;
     let ip = hex_word_ip(addr).ok_or(SocketError::BadHex)?;
-    if port.len() != 4 {
+    if port.len() != 4 || !port.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(SocketError::BadHex);
     }
     let port = u16::from_str_radix(port, 16).map_err(|_| SocketError::BadHex)?;
@@ -574,7 +594,7 @@ fn hex_endpoint(text: &str) -> Result<Endpoint, SocketError> {
 }
 
 fn proc_net_state(transport: &str, word: &str) -> Option<&'static str> {
-    if word.len() != 2 {
+    if word.len() != 2 || !word.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let datagram = matches!(transport, "udp" | "udplite" | "raw");
@@ -798,6 +818,8 @@ struct Key {
     local: Endpoint,
     remote: Endpoint,
     pid: Option<u32>,
+    /// Two sockets can share every address (SO_REUSEPORT); the inode tells them apart.
+    inode: Option<u64>,
 }
 
 /// Where a record came from.
@@ -855,6 +877,10 @@ fn record_data(
     if !origin.joined.is_empty() {
         data.set("linux.sockets.joined", origin.joined);
     }
+    let mapped = |e: &Endpoint| matches!(e.ip, Some(IpAddr::V6(v)) if v.to_ipv4_mapped().is_some());
+    if mapped(&row.local) || mapped(&row.remote) {
+        data.set("linux.sockets.v4_mapped", true);
+    }
     if !row.proto.is_empty() {
         data.set(NETWORK_TRANSPORT, row.proto);
     }
@@ -901,12 +927,14 @@ fn record_data(
 pub struct SocketsParserFactory {
     descriptor: ParserDescriptor,
     limits: Limits,
+    max_holders: usize,
 }
 
 impl Default for SocketsParserFactory {
     fn default() -> Self {
         Self {
             limits: LIMITS,
+            max_holders: MAX_HOLDERS_PER_INODE,
             descriptor: ParserDescriptor::new(
                 PARSER_ID,
                 "Collector socket lists (ss, lsof, /proc/net)",
@@ -935,6 +963,12 @@ impl SocketsParserFactory {
         self
     }
 
+    /// Lowers the most holders one inode keeps in the lsof join (default [`MAX_HOLDERS_PER_INODE`]).
+    pub fn with_max_holders(mut self, max: usize) -> Self {
+        self.max_holders = max.min(MAX_HOLDERS_PER_INODE);
+        self
+    }
+
     /// Lowers the duplicate set's and the join map's cap (default [`MAX_KEYS`]).
     pub fn with_max_keys(mut self, max: usize) -> Self {
         self.limits.max_pids = max.min(MAX_KEYS);
@@ -947,6 +981,7 @@ struct Run<'a> {
     host: &'a str,
     acquisition: Acquisition,
     limits: Limits,
+    max_holders: usize,
     cancelled: &'a dyn Fn() -> bool,
     fs: &'a dyn FileSystem,
     seen: HashSet<Key>,
@@ -967,7 +1002,7 @@ impl Run<'_> {
     }
 
     /// Scans one file; rows of a ps-like source go through the join (when given) and the duplicate set.
-    fn file(&mut self, file: &SockFile, join: Option<(&JoinMap, &str)>) {
+    fn file(&mut self, file: &SockFile, join: Option<(&JoinMap, &str)>, report: bool) {
         let reader = match self.fs.open(&file.path) {
             Ok(r) => r,
             Err(e) => {
@@ -1002,17 +1037,28 @@ impl Run<'_> {
                     lossy,
                     users_cut,
                 } => {
+                    let lsof_name = join.map_or("", |(_, name)| name);
                     for row in rows {
-                        for (row, joined) in expand(row, join) {
-                            if produced >= limits.max_records {
-                                row_skipped += 1;
-                                continue;
+                        let holders: &[Holder] = match (join, row.pid, row.inode) {
+                            (Some((map, _)), None, Some(inode)) => {
+                                map.get(&inode).map_or(&[][..], Vec::as_slice)
                             }
+                            _ => &[],
+                        };
+                        let n = holders.len().max(1);
+                        for i in 0..n {
+                            // The caps and the duplicate set are checked before a row is cloned.
+                            if produced >= limits.max_records {
+                                row_skipped += (n - i) as u64;
+                                break;
+                            }
+                            let holder = holders.get(i);
                             let key = Key {
                                 proto: row.proto.clone(),
                                 local: row.local.clone(),
                                 remote: row.remote.clone(),
-                                pid: row.pid,
+                                pid: holder.map(|h| h.pid).or(row.pid),
+                                inode: row.inode,
                             };
                             let mut undeduped = false;
                             if self.seen.contains(&key) {
@@ -1026,6 +1072,7 @@ impl Run<'_> {
                             }
                             produced += 1;
                             self.records += 1;
+                            let (row, joined) = with_holder(&row, holder, lsof_name);
                             let data = record_data(
                                 self.host,
                                 self.acquisition,
@@ -1047,6 +1094,7 @@ impl Run<'_> {
                     }
                     true
                 }
+                _ if !report => true,
                 other => match problem(&file.path, &limits, other) {
                     Some(e) => self.emit(Err(e)),
                     None => true,
@@ -1057,7 +1105,7 @@ impl Run<'_> {
             return;
         }
         let skipped = drive_skipped + row_skipped;
-        if skipped > 0 {
+        if skipped > 0 && report {
             self.emit(Err(ForensicError::other(
                 PARSER_ID,
                 format!(
@@ -1082,6 +1130,7 @@ impl Run<'_> {
                 }
             };
             let limits = self.limits;
+            let max_holders = self.max_holders;
             let cancelled = self.cancelled;
             scan(
                 reader,
@@ -1098,7 +1147,7 @@ impl Run<'_> {
                             if holders.iter().any(|h| h.pid == pid) {
                                 continue;
                             }
-                            if entries >= limits.max_pids {
+                            if entries >= limits.max_pids || holders.len() >= max_holders {
                                 lost += 1;
                                 if holders.is_empty() {
                                     map.remove(&inode);
@@ -1115,8 +1164,6 @@ impl Run<'_> {
                         }
                         true
                     }
-                    // A line that does not parse costs the join nothing; the others are reported.
-                    Seen::Bad { .. } => true,
                     other => match problem(&file.path, &limits, other) {
                         Some(e) => self.emit(Err(e)),
                         None => true,
@@ -1131,8 +1178,8 @@ impl Run<'_> {
             self.emit(Err(ForensicError::other(
                 PARSER_ID,
                 format!(
-                    "{lost} lsof row(s) past the {}-entry join map were not joined",
-                    self.limits.max_pids
+                    "{lost} lsof row(s) past the {}-entry join map or the {}-holder cap of an inode were not joined",
+                    self.limits.max_pids, self.max_holders
                 ),
             )));
         }
@@ -1140,35 +1187,29 @@ impl Run<'_> {
     }
 }
 
-/// The rows a /proc/net-like row becomes when lsof names its holders: one per pid, each with the
-/// fields it took from lsof named. A row with a pid, or with no holder known, stays as it is.
-fn expand(row: SocketRow, join: Option<(&JoinMap, &str)>) -> Vec<(SocketRow, Vec<Text>)> {
-    let lsof_name = join.map(|(_, name)| name).unwrap_or("");
-    let holders = match (join, row.pid, row.inode) {
-        (Some((map, _)), None, Some(inode)) => map.get(&inode),
-        _ => None,
+/// The row a holder of the socket makes: the /proc/net-like row with the pid, name and (when it has none)
+/// user the lsof row gave, each field named in the second value. No holder: the row as it is.
+fn with_holder(
+    row: &SocketRow,
+    holder: Option<&Holder>,
+    lsof_name: &str,
+) -> (SocketRow, Vec<Text>) {
+    let mut r = row.clone();
+    let Some(h) = holder else {
+        return (r, Vec::new());
     };
-    let Some(holders) = holders.filter(|h| !h.is_empty()) else {
-        return vec![(row, Vec::new())];
-    };
-    holders
-        .iter()
-        .map(|h| {
-            let mut r = row.clone();
-            let mut joined = vec![Text::from(format!("pid<-{lsof_name}"))];
-            r.pid = Some(h.pid);
-            if h.program.is_some() {
-                r.program = h.program.clone();
-                joined.push(Text::from(format!("program<-{lsof_name}")));
-            }
-            if r.uid.is_none() && r.user.is_none() && (h.uid.is_some() || h.user.is_some()) {
-                r.uid = h.uid;
-                r.user = h.user.clone();
-                joined.push(Text::from(format!("user<-{lsof_name}")));
-            }
-            (r, joined)
-        })
-        .collect()
+    let mut joined = vec![Text::from(format!("pid<-{lsof_name}"))];
+    r.pid = Some(h.pid);
+    if h.program.is_some() {
+        r.program = h.program.clone();
+        joined.push(Text::from(format!("program<-{lsof_name}")));
+    }
+    if r.uid.is_none() && r.user.is_none() && (h.uid.is_some() || h.user.is_some()) {
+        r.uid = h.uid;
+        r.user = h.user.clone();
+        joined.push(Text::from(format!("user<-{lsof_name}")));
+    }
+    (r, joined)
 }
 
 fn classify(path: &FPath) -> Option<(String, Kind)> {
@@ -1204,6 +1245,7 @@ impl ArtifactParserFactory for SocketsParserFactory {
         let acquisition = ctx.acquisition();
         let cancellation = ctx.cancellation().clone();
         let limits = self.limits;
+        let max_holders = self.max_holders;
         let layout = match detect(fs.as_ref()) {
             Ok(Some(layout)) => layout,
             Ok(None) => return Ok(ParserRun::push(|_| Ok(()))),
@@ -1236,6 +1278,7 @@ impl ArtifactParserFactory for SocketsParserFactory {
                 host: &host,
                 acquisition,
                 limits,
+                max_holders,
                 cancelled: &cancelled,
                 fs: fs.as_ref(),
                 seen: HashSet::new(),
@@ -1250,16 +1293,20 @@ impl ArtifactParserFactory for SocketsParserFactory {
             let proc_net = of(|k| matches!(k, Kind::ProcNet(_)));
             let lsof = of(|k| matches!(k, Kind::Lsof));
             for file in &ss {
-                run.file(file, None);
+                run.file(file, None, true);
                 if run.stopped {
                     return Ok(());
                 }
             }
+            // The lsof files are read once for the join (their problems are reported then) and, only
+            // when /proc/net gave nothing, once more as the base (their problems are not repeated).
+            let mut lsof_reported = false;
             if run.records == 0 && !proc_net.is_empty() {
+                lsof_reported = true;
                 let map = run.lsof_map(&lsof);
                 let lsof_name = lsof.first().map(|f| f.name.as_str()).unwrap_or("");
                 for file in &proc_net {
-                    run.file(file, Some((&map, lsof_name)));
+                    run.file(file, Some((&map, lsof_name)), true);
                     if run.stopped {
                         return Ok(());
                     }
@@ -1267,7 +1314,7 @@ impl ArtifactParserFactory for SocketsParserFactory {
             }
             if run.records == 0 {
                 for file in &lsof {
-                    run.file(file, None);
+                    run.file(file, None, !lsof_reported);
                     if run.stopped {
                         return Ok(());
                     }
