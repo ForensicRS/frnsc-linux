@@ -14,7 +14,7 @@ tree) and the collector's text outputs (bodyfile, process lists, socket lists, h
 follows a symbolic link. `Layout::chroot` gives the filesystem the catalog parsers expect. The
 `linux.collector` parser emits the layout as one record (for UAC, with the version, command line,
 host, time zone and start time from `uac.log`). `linux.bodyfile` streams the collection's mactime
-bodyfile (one record per file, with no time invented for a `0`, `-1` or empty one).
+bodyfile (one record per file with `file.mtime`/`file.ctime` and the other times, none invented for a `0`, `-1` or empty one).
 
 ## Development
 

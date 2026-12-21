@@ -12,7 +12,9 @@
 //!
 //! The record's time is the modification time, else the change time, else none: never the time of the
 //! parse or of the collection. A field that does not parse is left out of the record and named in
-//! `linux.bodyfile.bad_fields`; the line is still a record.
+//! `linux.bodyfile.bad_fields`; the line is still a record. That list is the only signal: a junk
+//! mtime beside a valid ctime moves the record's time to the ctime. Negative times other than `-1`
+//! are junk in this sense. A gzip-compressed bodyfile is not decompressed (UAC writes plain text).
 //!
 //! # Bounds
 //!
@@ -75,6 +77,10 @@ impl std::fmt::Display for BodyfileError {
 impl std::error::Error for BodyfileError {}
 
 /// One bodyfile line.
+/// A column that holds something but not a value of its type is left out and named in
+/// [`Self::bad_fields`]: that list is the only signal of it (a junk mtime beside a valid ctime moves
+/// [`Self::time`] to the ctime).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BodyRecord {
     pub md5: Option<String>,
@@ -233,7 +239,7 @@ fn parse_time(col: &[u8]) -> Result<Option<Time>, ()> {
         Some(at) => (&col[..at], &col[at + 1..]),
         None => (col, &col[..0]),
     };
-    let has_dot = frac.len() != col.len() - whole.len() || col.contains(&b'.');
+    let has_dot = col.contains(&b'.');
     if whole.is_empty()
         || whole.len() > 18
         || !whole.iter().all(u8::is_ascii_digit)
@@ -366,11 +372,13 @@ pub(crate) fn scan<R: Read>(
 /// Parses the bodyfile of a collection (`linux.bodyfile`); see the module docs.
 pub struct BodyfileParserFactory {
     descriptor: ParserDescriptor,
+    limits: Limits,
 }
 
 impl Default for BodyfileParserFactory {
     fn default() -> Self {
         Self {
+            limits: LIMITS,
             descriptor: ParserDescriptor::new(
                 PARSER_ID,
                 "Collector bodyfile (mactime)",
@@ -389,6 +397,12 @@ impl Default for BodyfileParserFactory {
 impl BodyfileParserFactory {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Lowers the record cap (default [`MAX_RECORDS`]); for tests and callers that want fewer.
+    pub fn with_max_records(mut self, max: u64) -> Self {
+        self.limits.max_records = max.min(MAX_RECORDS);
+        self
     }
 }
 
@@ -449,33 +463,33 @@ fn record_data(
         crtime,
         ..
     } = record;
-    data.set("file.path", path);
+    data.set(FILE_PATH, path);
     if let Some(v) = inode {
-        data.set("file.inode", v);
+        data.set(FILE_INODE, v);
     }
     if let Some(v) = mode {
         data.set("file.mode", v);
     }
     if let Some(v) = uid {
-        data.set("file.uid", v);
+        data.set(FILE_UID, v);
     }
     if let Some(v) = gid {
         data.set("file.gid", v);
     }
     if let Some(v) = size {
-        data.set("file.size", v);
+        data.set(FILE_SIZE, v);
     }
     if let Some(v) = atime {
-        data.set("file.accessed", v);
+        data.set(FILE_ACCESSED, v);
     }
     if let Some(v) = mtime {
-        data.set("file.modified", v);
+        data.set(FILE_MODIFIED, v);
     }
     if let Some(v) = ctime {
-        data.set("file.changed", v);
+        data.set(FILE_CHANGED, v);
     }
     if let Some(v) = crtime {
-        data.set("file.created", v);
+        data.set(FILE_CREATED, v);
     }
     if let Some(v) = md5 {
         data.set("file.hash.md5", v);
@@ -502,6 +516,7 @@ impl ArtifactParserFactory for BodyfileParserFactory {
         let host = ctx.host().to_string();
         let acquisition = ctx.acquisition();
         let cancellation = ctx.cancellation().clone();
+        let limits = self.limits;
         let layout = match detect(fs.as_ref()) {
             Ok(Some(layout)) => layout,
             Ok(None) => return Ok(ParserRun::push(|_| Ok(()))),
@@ -534,7 +549,7 @@ impl ArtifactParserFactory for BodyfileParserFactory {
                 let mut stopped = false;
                 scan(
                     file,
-                    &LIMITS,
+                    &limits,
                     &|| cancellation.is_cancelled(),
                     &mut |entry| {
                         let item = match entry {
@@ -559,7 +574,8 @@ impl ArtifactParserFactory for BodyfileParserFactory {
                             Entry::Skipped(n) => Err(ForensicError::other(
                                 PARSER_ID,
                                 format!(
-                                    "{path}: {n} line(s) after the first {MAX_RECORDS} records were skipped"
+                                    "{path}: {n} line(s) after the first {} records were skipped",
+                                    limits.max_records
                                 ),
                             )),
                             Entry::TooLarge => Err(ForensicError::limit_exceeded(

@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `linux.bodyfile` streams the mactime bodyfile of a collection (UAC's `bodyfile/bodyfile.txt`, found through
   `collector::detect`) as one record per file: `file.path`, `file.inode`, `file.mode`, `file.uid`,
-  `file.gid`, `file.size`, the four times, `file.hash.md5` and `linux.bodyfile.line_number`. The name
+  `file.gid`, `file.size`, the four times (`file.accessed`, `file.mtime`, `file.ctime`, `file.created`), `file.hash.md5` and `linux.bodyfile.line_number`. The name
   is split from both ends so a `|` in it is kept; a `name -> target` suffix also sets
   `linux.bodyfile.link_target`. Times `0`, `-1` and empty are unknown and the record's time is its
   mtime, else ctime, else none. `bodyfile::parse_line` is the line parser. A line is cut at 16 MiB

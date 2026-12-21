@@ -6,6 +6,18 @@ use forensic_rs::prelude::testing::{collect_run, InMemoryVirtualFileSystem};
 use forensic_rs::prelude::*;
 use frnsc_linux::bodyfile::{BodyfileParserFactory, MAX_LINE_BYTES};
 
+/// The ECS names the rest of the ecosystem reads: a literal that drifts from the dictionary fails here.
+#[test]
+fn the_times_use_the_dictionary_names() {
+    assert_eq!(FILE_MODIFIED, "file.mtime");
+    assert_eq!(FILE_CHANGED, "file.ctime");
+    let items = run(uac_with_bodyfile("0|/a|1|-rw|0|0|1|1|2|3|4\n"));
+    let r = items[0].as_ref().unwrap();
+    assert_eq!(r.field_as_date("file.mtime").unwrap().to_unix_secs(), 2);
+    assert_eq!(r.field_as_date("file.ctime").unwrap().to_unix_secs(), 3);
+    assert!(r.field("file.modified").is_none() && r.field("file.changed").is_none());
+}
+
 const UAC_LOG: &str = "2026-08-01 09:34:25 +0000 INF Unix-like Artifacts Collector 9.9.9\n";
 
 fn uac_with_bodyfile(body: impl Into<Vec<u8>>) -> InMemoryVirtualFileSystem {
@@ -47,31 +59,31 @@ fn it_streams_one_record_per_line_and_skips_comments() {
         rs[0].artifact(),
         &Artifact::from(LinuxArtifacts::Other("bodyfile".to_string()))
     );
-    assert_eq!(rs[7].field_as_str("file.path"), Some("/d/f7"));
+    assert_eq!(rs[7].field_as_str(FILE_PATH), Some("/d/f7"));
     assert_eq!(rs[7].field_as_str("file.mode"), Some("-rw-r--r--"));
-    assert_eq!(rs[7].field_as_str("file.inode"), Some("7"));
+    assert_eq!(rs[7].field_as_str(FILE_INODE), Some("7"));
     assert_eq!(
         rs[7].field_as_str("artifact.path"),
         Some("/bodyfile/bodyfile.txt")
     );
-    assert_eq!(rs[7].field_as_u64("file.size"), Some(7));
-    assert_eq!(rs[7].field_as_u64("file.uid"), Some(1000));
+    assert_eq!(rs[7].field_as_u64(FILE_SIZE), Some(7));
+    assert_eq!(rs[7].field_as_u64(FILE_UID), Some(1000));
     assert_eq!(rs[7].field_as_u64("file.gid"), Some(100));
     assert_eq!(rs[7].field_as_u64("linux.bodyfile.line_number"), Some(9));
     assert_eq!(
-        rs[7].field_as_date("file.accessed").unwrap().to_unix_secs(),
+        rs[7].field_as_date(FILE_ACCESSED).unwrap().to_unix_secs(),
         1_700_000_003
     );
     assert_eq!(
-        rs[7].field_as_date("file.modified").unwrap().to_unix_secs(),
+        rs[7].field_as_date(FILE_MODIFIED).unwrap().to_unix_secs(),
         1_700_000_002
     );
     assert_eq!(
-        rs[7].field_as_date("file.changed").unwrap().to_unix_secs(),
+        rs[7].field_as_date(FILE_CHANGED).unwrap().to_unix_secs(),
         1_700_000_001
     );
     assert_eq!(
-        rs[7].field_as_date("file.created").unwrap().to_unix_secs(),
+        rs[7].field_as_date(FILE_CREATED).unwrap().to_unix_secs(),
         1_700_000_000
     );
     assert!(rs[7].field("file.hash.md5").is_none());
@@ -89,10 +101,10 @@ fn the_record_time_is_mtime_then_ctime_then_none() {
     assert_eq!(rs[1].field_as_date(TIMESTAMP).unwrap().to_unix_secs(), 10);
     // No mtime or ctime: no time at all, though atime and crtime exist.
     assert!(rs[2].field_as_date(TIMESTAMP).is_none());
-    assert!(rs[2].field("file.modified").is_none());
-    assert!(rs[2].field("file.changed").is_none());
+    assert!(rs[2].field(FILE_MODIFIED).is_none());
+    assert!(rs[2].field(FILE_CHANGED).is_none());
     assert_eq!(
-        rs[2].field_as_date("file.accessed").unwrap().to_unix_secs(),
+        rs[2].field_as_date(FILE_ACCESSED).unwrap().to_unix_secs(),
         5
     );
 }
@@ -106,12 +118,12 @@ fn names_links_hashes_and_flags_are_recorded() {
     let items = run(uac_with_bodyfile(body));
     let rs = records(&items);
     assert_eq!(rs.len(), 4);
-    assert_eq!(rs[0].field_as_str("file.path"), Some("/a|b|c"));
+    assert_eq!(rs[0].field_as_str(FILE_PATH), Some("/a|b|c"));
     assert_eq!(
         rs[0].field_as_str("file.hash.md5"),
         Some("5d41402abc4b2a76b9719d911017c592")
     );
-    assert_eq!(rs[1].field_as_str("file.path"), Some("/bin -> usr/bin"));
+    assert_eq!(rs[1].field_as_str(FILE_PATH), Some("/bin -> usr/bin"));
     assert_eq!(
         rs[1].field_as_str("linux.bodyfile.link_target"),
         Some("usr/bin")
@@ -120,7 +132,7 @@ fn names_links_hashes_and_flags_are_recorded() {
     assert!(rs[2].field("linux.bodyfile.path_lossy").is_some());
     assert!(rs[0].field("linux.bodyfile.path_lossy").is_none());
     assert!(rs[3].field("linux.bodyfile.bad_fields").is_some());
-    assert!(rs[3].field("file.uid").is_none());
+    assert!(rs[3].field(FILE_UID).is_none());
 }
 
 #[test]
@@ -133,8 +145,8 @@ fn a_bad_line_is_an_error_and_the_file_goes_on() {
 
 #[test]
 fn a_line_cut_at_the_cap_is_flagged_in_its_record() {
-    // The name is longer than the cap and the cap eats the tail columns: the nine trailing columns
-    // are all part of the 16 MiB that is kept, because the long part is the name.
+    // The name alone is longer than the cap, so the cut removes the trailing columns and the line is
+    // an error, not a record.
     let mut body = format!("0|/{}", "a".repeat(MAX_LINE_BYTES + 10)).into_bytes();
     body.extend_from_slice(b"|1|-rw|0|0|1|1|2|3|4\n0|/next|1|-rw|0|0|1|1|2|3|4\n");
     let items = run(uac_with_bodyfile(body));
@@ -144,7 +156,7 @@ fn a_line_cut_at_the_cap_is_flagged_in_its_record() {
     assert!(message.contains("longer than"), "{message}");
     // ...and the line after it is intact.
     assert_eq!(
-        items[1].as_ref().unwrap().field_as_str("file.path"),
+        items[1].as_ref().unwrap().field_as_str(FILE_PATH),
         Some("/next")
     );
     assert!(items[1]
@@ -164,9 +176,28 @@ fn a_cut_line_that_still_parses_is_flagged_truncated() {
     assert_eq!(items.len(), 1);
     let r = items[0].as_ref().unwrap();
     assert!(r.field("linux.bodyfile.truncated").is_some());
-    assert_eq!(r.field_as_str("file.path"), Some("/a"));
+    assert_eq!(r.field_as_str(FILE_PATH), Some("/a"));
     // The cut crtime is 16 MiB of nines: not a time, so it is listed and no time is invented.
-    assert!(r.field("file.created").is_none());
+    assert!(r.field(FILE_CREATED).is_none());
+    assert!(r.field("linux.bodyfile.bad_fields").is_some());
+}
+
+#[test]
+fn the_record_cap_ends_the_file_with_one_counting_error() {
+    let body = "0|/a|1|-rw|0|0|1|1|2|3|4\n".repeat(5);
+    let sources = TriageSources::builder()
+        .vfs(Arc::new(uac_with_bodyfile(body)))
+        .acquisition(Acquisition::ImageRead)
+        .build();
+    let triage = TriageContext::new("TEST-HOST", "default");
+    let cancellation = CancellationToken::new();
+    let ctx = ParseContext::new(&sources, &triage, &cancellation);
+    let parser = BodyfileParserFactory::new().with_max_records(3);
+    let items = collect_run(parser.open(&ctx).unwrap()).unwrap();
+    assert_eq!(items.len(), 4);
+    assert!(items[..3].iter().all(|i| i.is_ok()));
+    let message = format!("{:?}", items[3].as_ref().unwrap_err());
+    assert!(message.contains("2 line(s)"), "{message}");
 }
 
 #[test]
