@@ -285,7 +285,7 @@ fn next_word<'a>(rest: &mut &'a str) -> Option<&'a str> {
     Some(word)
 }
 
-fn parse_u32(word: &str) -> Option<u32> {
+pub(crate) fn parse_u32(word: &str) -> Option<u32> {
     if word.is_empty() || word.len() > 10 || !word.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -540,7 +540,7 @@ pub(crate) enum Entry<T> {
     Failed(std::io::Error),
 }
 
-enum Item<'a> {
+pub(crate) enum Item<'a> {
     Line {
         number: u64,
         bytes: &'a [u8],
@@ -552,7 +552,7 @@ enum Item<'a> {
 }
 
 /// Streams the non-blank lines of `reader` to `sink` (which returns false to stop), one at a time.
-fn drive<R: Read>(
+pub(crate) fn drive<R: Read>(
     reader: R,
     limits: &Limits,
     cancelled: &dyn Fn() -> bool,

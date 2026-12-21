@@ -15,7 +15,8 @@
 //! are landed, resolved through the run's artifact catalog (no hardcoded paths). [`collector`]
 //! (`linux.collector`) detects what kind of Linux collection a filesystem holds and where, and
 //! [`bodyfile::BodyfileParserFactory`] (`linux.bodyfile`) streams its mactime bodyfile and
-//! [`processes::ProcessesParserFactory`] (`linux.processes`) its ps process lists.
+//! [`processes::ProcessesParserFactory`] (`linux.processes`) its ps process lists and
+//! [`sockets::SocketsParserFactory`] (`linux.sockets`) its `ss`, `lsof` and `/proc/net` socket lists.
 
 pub mod bodyfile;
 pub mod collector;
@@ -29,6 +30,7 @@ pub mod packages;
 pub mod processes;
 pub mod schedule;
 pub mod shell;
+pub mod sockets;
 mod text;
 pub mod units;
 pub mod unix;
@@ -56,6 +58,7 @@ pub fn standard_parsers() -> Vec<Arc<dyn ArtifactParserFactory>> {
         Arc::new(collector::CollectorParserFactory::new()),
         Arc::new(bodyfile::BodyfileParserFactory::new()),
         Arc::new(processes::ProcessesParserFactory::new()),
+        Arc::new(sockets::SocketsParserFactory::new()),
     ];
     #[cfg(feature = "journal")]
     parsers.push(Arc::new(journal::JournalParserFactory::new()));
