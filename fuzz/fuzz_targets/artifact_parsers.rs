@@ -6,8 +6,9 @@
 //! keys, cron/at/anacron/timers, systemd units and SysV scripts, identity files, utmp/wtmp/lastlog
 //! and journald.
 //!
-//! The first input byte picks which artifact the rest is written as (see `SLOTS` then
-//! `UAC_SLOTS`); for the slots with a companion file (Docker's log and `config.v2.json`), the body
+//! The first input byte picks which artifact the rest is written as (bits 0-5, see `SLOTS` then
+//! `UAC_SLOTS`; for a UAC slot bit 6 states `Time zone: UTC` in `uac.log` and bit 7 prints UTC in
+//! `date.txt` instead); for the slots with a companion file (Docker's log and `config.v2.json`), the body
 //! is split at the first `\0\xff` into the main file and the companion. The `UAC_SLOTS` are the
 //! text outputs of a UAC collection (bodyfile, ps, ss/lsof//proc/net, hash lists): they are not in
 //! the artifact catalog, so the file is written into a synthetic UAC tree (`uac.log`, `[root]`)
@@ -273,17 +274,27 @@ fuzz_target!(|data: &[u8]| {
     let Some((&selector, body)) = data.split_first() else {
         return;
     };
-    let pick = selector as usize % (SLOTS.len() + UAC_SLOTS.len());
+    // Bits 0-5 pick the slot; bit 6 makes `uac.log` state `Time zone: UTC` and bit 7 (when bit 6
+    // is clear) writes `live_response/system/date.txt` printing UTC, so `linux.processes` reaches its
+    // `lstart` -> timestamp branch; with neither the host's zone is unknown and no time is set.
+    let pick = (selector & 0x3f) as usize % (SLOTS.len() + UAC_SLOTS.len());
     let (path, companion) = match SLOTS.get(pick) {
         Some((_, _, path, companion)) => (*path, *companion),
         None => UAC_SLOTS[pick - SLOTS.len()],
     };
     let mut vfs = InMemoryVirtualFileSystem::new();
     if pick >= SLOTS.len() {
-        vfs.add_file(
-            "uac.log",
-            b"2026-08-01 09:34:25 +0000 INF Unix-like Artifacts Collector 9.9.9\n".to_vec(),
-        );
+        let mut log =
+            b"2026-08-01 09:34:25 +0000 INF Unix-like Artifacts Collector 9.9.9\n".to_vec();
+        if selector & 0x40 != 0 {
+            log.extend_from_slice(b"2026-08-01 09:34:25 +0000 INF Time zone: UTC\n");
+        } else if selector & 0x80 != 0 {
+            vfs.add_file(
+                "live_response/system/date.txt",
+                b"Sat Aug  1 09:34:25 UTC 2026\n".to_vec(),
+            );
+        }
+        vfs.add_file("uac.log", log);
         vfs.add_file("[root]/etc/os-release", b"ID=debian\n".to_vec());
     }
     match (companion, body.windows(2).position(|w| w == b"\0\xff")) {

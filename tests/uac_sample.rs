@@ -118,7 +118,21 @@ fn a_real_uac_collection_parses() {
     let of = |name: &str| counts.iter().find(|(n, _)| *n == name).map(|(_, c)| c);
 
     assert_eq!(of("collector").map(|c| (c.records, c.errors)), Some((1, 0)));
-    if let Some(path) = layout.extras_of(Extra::Bodyfile).next() {
+    for kind in [Extra::Bodyfile, Extra::Processes, Extra::Sockets] {
+        assert!(
+            layout.extras_of(kind).next().is_some(),
+            "the sample has no {} extra",
+            kind.name()
+        );
+    }
+    for (name, count) in &counts {
+        assert_eq!(count.errors, 0, "{name}: {} error items", count.errors);
+    }
+    {
+        let path = layout
+            .extras_of(Extra::Bodyfile)
+            .next()
+            .expect("checked above");
         let file = std::fs::File::open(format!("{root}/{}", path.as_str().trim_start_matches('/')))
             .expect("the bodyfile opens");
         let mut lines = 0u64;
@@ -131,10 +145,6 @@ fn a_real_uac_collection_parses() {
         let count = of("bodyfile").expect("counted");
         assert_eq!(count.records + count.errors, lines);
     }
-    if layout.extras_of(Extra::Processes).next().is_some() {
-        assert!(of("processes").is_some_and(|c| c.records > 0));
-    }
-    if layout.extras_of(Extra::Sockets).next().is_some() {
-        assert!(of("sockets").is_some_and(|c| c.records > 0));
-    }
+    assert!(of("processes").is_some_and(|c| c.records > 0));
+    assert!(of("sockets").is_some_and(|c| c.records > 0));
 }
