@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `collector::detect` finds a Linux collection in a filesystem (a folder, zip or chrooted view): a
+  UAC collection (`uac.log` beside `[root]`) or a generic Linux root (`etc/os-release`, or
+  `etc/passwd` and `var`), at the root or up to three levels down, reading at most 2,000
+  directory entries and never following a symbolic link. The `Layout` it returns names the Linux
+  root, the collector and the UAC text outputs that exist (bodyfile, process, socket and hash
+  lists); `Layout::chroot` roots a filesystem at the Linux root.
+- `linux.collector` emits that layout as one record per host, and for UAC the collector version,
+  command line, host name, time zone and architecture from the first 4,000 lines of `uac.log`;
+  the record's time is the first log line's, and absent when that line has none.
 - `linux.units` reports a systemd unit linked to `/dev/null` as masked (one record,
   `linux.units.systemd.masked = true`), instead of an error that the file was not found: masking
   is how a service is silenced. Every unit file that is a symlink carries its stored target in

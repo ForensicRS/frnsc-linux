@@ -5,6 +5,16 @@ Linux artifact parsers: utmp/wtmp/btmp/lastlog login records, journald, syslog a
 Part of the [ForensicRS](https://github.com/ForensicRS) ecosystem, built on
 [`forensic-rs`](https://github.com/ForensicRS/forensic-rs).
 
+## Collections from other collectors
+
+`collector::detect(&dyn FileSystem)` finds a Linux collection in a folder, zip or chrooted view: the
+root (`/`, a folder one to three levels down, or UAC's `[root]`), the collector (UAC or a plain
+tree) and the collector's text outputs (bodyfile, process lists, socket lists, hash lists) that the
+`Layout` names for the parsers that read them. It reads at most 2,000 directory entries and never
+follows a symbolic link. `Layout::chroot` gives the filesystem the catalog parsers expect. The
+`linux.collector` parser emits the layout as one record (for UAC, with the version, command line,
+host, time zone and start time from `uac.log`).
+
 ## Development
 
 This crate is meant to be developed inside the ForensicRS workspace

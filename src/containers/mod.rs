@@ -34,7 +34,7 @@ mod cri;
 mod docker;
 mod kubernetes;
 mod reassembly;
-mod time;
+pub(crate) mod time;
 
 use std::collections::BTreeMap;
 use std::io::Read;

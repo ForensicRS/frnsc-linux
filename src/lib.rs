@@ -12,8 +12,10 @@
 //! [`identity::IdentityParserFactory`] (`linux.identity`), [`containers::ContainersParserFactory`]
 //! (`linux.containers`, Docker `json-file`/containerd-CRI/Kubernetes symlinks) and, behind
 //! `features = ["journal"]` (default on), [`journal::JournalParserFactory`] (`linux.journal`) —
-//! are landed, resolved through the run's artifact catalog (no hardcoded paths).
+//! are landed, resolved through the run's artifact catalog (no hardcoded paths). [`collector`]
+//! (`linux.collector`) detects what kind of Linux collection a filesystem holds and where.
 
+pub mod collector;
 pub mod containers;
 pub mod identity;
 mod ini;
@@ -47,6 +49,7 @@ pub fn standard_parsers() -> Vec<Arc<dyn ArtifactParserFactory>> {
         Arc::new(units::UnitsParserFactory::new()),
         Arc::new(identity::IdentityParserFactory::new()),
         Arc::new(containers::ContainersParserFactory::new()),
+        Arc::new(collector::CollectorParserFactory::new()),
     ];
     #[cfg(feature = "journal")]
     parsers.push(Arc::new(journal::JournalParserFactory::new()));
