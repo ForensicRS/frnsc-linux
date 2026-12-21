@@ -21,7 +21,8 @@
 //!
 //! # Several files
 //!
-//! The first ps file of the layout's order of preference is the primary: one record per row. The other
+//! The first ps file of the layout's order of preference with a usable header and a row is the primary:
+//! one record per row (an empty file or one with an unusable header costs one error and is passed over). The other
 //! ps files and `running_processes_full_paths.txt` (`ls -l /proc/*/exe`) only add what the primary row
 //! lacks, by pid, through a map of at most [`MAX_PIDS`] pids; `linux.processes.joined` names each field
 //! taken from another file. Only the `exe` file gives `process.executable` (a ` (deleted)` suffix is
@@ -34,6 +35,13 @@
 //! [`MAX_RECORDS`] lines (records and errors) the rest is only counted, in one trailing error. A value
 //! taken from a secondary file that is over [`MAX_JOIN_VALUE`] bytes, or a pid past the map's cap, is
 //! not joined and one error says how many.
+//!
+//! The files of a collection are captured one after another, so the join by pid is across different
+//! instants: a pid that was reused between two captures can attach another process's parent, user or
+//! executable. ¨linux.processes.joined¨ marks every such field so a reader can weigh it. Worst-case memory of
+//! the join map is its pids (at most [¨MAX_PIDS¨] entries, a few dozen bytes each) plus the executable paths
+//! it holds, at most [¨MAX_JOIN_VALUE¨] bytes each and, being text of a file read to at most
+//! [¨MAX_FILE_BYTES¨], at most that much in all (512 MiB); a record also gets a copy of its pid's path.
 
 use std::collections::HashMap;
 use std::io::{BufReader, Read};
@@ -256,8 +264,9 @@ pub struct PsRow {
 }
 
 impl PsRow {
-    /// A kernel thread: ps shows its name in brackets.
-    pub fn is_kernel_thread(&self) -> bool {
+    /// The command is in square brackets, as ps shows a kernel thread. Only what argv says: a
+    /// process can set its own argv to look like one, so this is never called a kernel thread.
+    pub fn is_bracketed(&self) -> bool {
         self.command.starts_with('[') && self.command.ends_with(']')
     }
 }
@@ -377,6 +386,7 @@ pub fn parse_ps_line(header: &PsHeader, line: &str) -> Result<PsRow, PsError> {
         .map(|(_, before)| before)
         .unwrap_or(&[]);
     for column in columns {
+        let before = rest;
         let mut words: [&str; 5] = [""; 5];
         for slot in words.iter_mut().take(column.width()) {
             *slot = next_word(&mut rest).ok_or(PsError::TooFewColumns { found, need })?;
@@ -400,7 +410,11 @@ pub fn parse_ps_line(header: &PsHeader, line: &str) -> Result<PsRow, PsError> {
                 }
             }
             Column::Started => {
-                let raw = words.join(" ");
+                let raw = before
+                    .get(..before.len() - rest.len())
+                    .unwrap_or("")
+                    .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                    .to_string();
                 if raw.len() > MAX_WORD {
                     bad.push("start");
                 } else {
@@ -604,6 +618,7 @@ pub(crate) fn scan_ps<R: Read>(
     sink: &mut dyn FnMut(Entry<PsRow>) -> bool,
 ) {
     let mut header: Option<PsHeader> = None;
+    let mut header_text = String::new();
     drive(reader, limits, cancelled, &mut |item| match item {
         Item::Line { number, bytes, cut } => {
             let text = String::from_utf8_lossy(bytes);
@@ -612,6 +627,7 @@ pub(crate) fn scan_ps<R: Read>(
                 return match PsHeader::parse(&text) {
                     Ok(h) => {
                         header = Some(h);
+                        header_text = text.to_string();
                         true
                     }
                     Err(error) => {
@@ -620,6 +636,13 @@ pub(crate) fn scan_ps<R: Read>(
                     }
                 };
             };
+            // A header repeated inside the file (two runs concatenated) is not a row.
+            if text
+                .split_ascii_whitespace()
+                .eq(header_text.split_ascii_whitespace())
+            {
+                return true;
+            }
             sink(match parse_ps_line(h, &text) {
                 Ok(row) => Entry::Row {
                     number,
@@ -870,8 +893,8 @@ fn record_data(
     if origin.lossy {
         data.set("linux.processes.command_lossy", true);
     }
-    if row.is_kernel_thread() {
-        data.set("linux.processes.kernel_thread", true);
+    if row.is_bracketed() {
+        data.set("linux.processes.bracketed", true);
     }
     if !row.bad_fields.is_empty() {
         let names: Vec<Text> = row
@@ -905,6 +928,37 @@ fn record_data(
     }
     data.set(PROCESS_COMMAND_LINE, row.command);
     data
+}
+
+fn is_header_error(error: &PsError) -> bool {
+    matches!(
+        error,
+        PsError::NoPidColumn | PsError::NoCommandColumn | PsError::CommandNotLast
+    )
+}
+
+/// Reads the head of a ps file: ¨None¨ when it has a usable header and a first line to go on, else the
+/// error that says why it cannot be the primary.
+fn probe(fs: &dyn FileSystem, path: &FPath, limits: &Limits) -> Option<ForensicError> {
+    let file = match fs.open(path) {
+        Ok(file) => file,
+        Err(e) => return Some(e.with_path(path.to_owned())),
+    };
+    let mut verdict = Some(ForensicError::invalid_format(
+        "ps output",
+        format!("{PARSER_ID}: {path}: no header or no process rows"),
+    ));
+    scan_ps(file, limits, &|| false, &mut |entry| {
+        if let Entry::Bad { error, .. } = &entry {
+            if is_header_error(error) {
+                verdict = problem(path, limits, entry);
+                return false;
+            }
+        }
+        verdict = None;
+        false
+    });
+    verdict
 }
 
 fn is_exe_file(path: &FPath) -> bool {
@@ -945,15 +999,47 @@ impl ArtifactParserFactory for ProcessesParserFactory {
             .extras_of(Extra::Processes)
             .map(|p| p.to_owned())
             .collect();
-        let Some(primary) = files.iter().find(|p| !is_exe_file(p)).cloned() else {
-            return Ok(ParserRun::push(|_| Ok(())));
+        // The first ps file with a usable header and at least one row is the primary; one that is
+        // empty or whose header is unusable costs one error and is passed over.
+        let mut preamble: Vec<ForensicError> = Vec::new();
+        let mut passed_over: Vec<FPathBuf> = Vec::new();
+        let mut chosen: Option<FPathBuf> = None;
+        for path in files.iter().filter(|p| !is_exe_file(p)) {
+            match probe(fs.as_ref(), path, &limits) {
+                None => {
+                    chosen = Some(path.clone());
+                    break;
+                }
+                Some(e) => {
+                    preamble.push(e);
+                    passed_over.push(path.clone());
+                }
+            }
+        }
+        let Some(primary) = chosen else {
+            return Ok(ParserRun::push(move |out| {
+                for e in preamble {
+                    if out.emit(Err(e)).is_stop() {
+                        break;
+                    }
+                }
+                Ok(())
+            }));
         };
-        let others: Vec<FPathBuf> = files.into_iter().filter(|p| *p != primary).collect();
+        let others: Vec<FPathBuf> = files
+            .into_iter()
+            .filter(|p| *p != primary && !passed_over.contains(p))
+            .collect();
         let source = ctx.register_source(SourceKey::Path(primary.as_str().to_string()));
         let offset = utc_offset_seconds(fs.as_ref(), &layout);
 
         Ok(ParserRun::push(move |out| {
             let mut stopped = false;
+            for e in std::mem::take(&mut preamble) {
+                if out.emit(Err(e)).is_stop() {
+                    return Ok(());
+                }
+            }
             let cancelled = || cancellation.is_cancelled();
             let mut joins: HashMap<u32, Join> = HashMap::new();
             let mut losses = JoinLosses::default();
@@ -1060,13 +1146,14 @@ impl ArtifactParserFactory for ProcessesParserFactory {
                             if let (None, Some(s)) = (row.lstart, &join.start) {
                                 row.lstart = Some(s.value.0);
                                 row.start_raw = Some(s.value.1.clone());
+                                row.bad_fields.retain(|f| *f != "start");
                                 note("start", s.from);
                             }
                             if let (None, Some(s)) = (row.elapsed_secs, &join.elapsed) {
                                 row.elapsed_secs = Some(s.value);
                                 note("uptime", s.from);
                             }
-                            extras.exe = join.exe.take();
+                            extras.exe = join.exe.clone();
                         }
                         Ok(record_data(
                             &host,
@@ -1145,7 +1232,7 @@ mod tests {
         assert_eq!(r.pid, 44);
         assert_eq!(r.user, Some(PsUser::Name("root".into())));
         assert_eq!(r.command, "/usr/bin/x --flag a b");
-        assert_eq!(r.start_raw.as_deref(), Some("Sat Aug 1 09:28:46 2026"));
+        assert_eq!(r.start_raw.as_deref(), Some("Sat Aug  1 09:28:46 2026"));
         let t = r.lstart.unwrap();
         assert_eq!(
             (t.year, t.month, t.day, t.hour, t.minute, t.second),
@@ -1227,13 +1314,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!((r.pid, r.ppid), (2, Some(0)));
-        assert!(r.is_kernel_thread());
+        assert!(r.is_bracketed());
         let r = parse_ps_line(&h(PLAIN), "   1409 tty1     00:00:00 login").unwrap();
         assert_eq!(
             (r.pid, r.user.clone(), r.command.as_str()),
             (1409, None, "login")
         );
-        assert!(!r.is_kernel_thread());
+        assert!(!r.is_bracketed());
     }
 
     #[test]
@@ -1465,6 +1552,16 @@ mod tests {
             true
         });
         assert_eq!(m, 0);
+    }
+
+    #[test]
+    fn scan_skips_a_header_line_repeated_inside_the_file() {
+        // A file concatenated from two runs repeats its header: not a row, not an error.
+        let text = format!("{ETIME}\n 1 root 00:01 a\n{ETIME}\n   PID  USER   ELAPSED  COMMAND  \n 2 root 00:01 b\n");
+        let e = scan_all(text.as_bytes(), &limits());
+        assert_eq!(e.len(), 2);
+        assert!(matches!(e[0], Entry::Row { number: 2, .. }));
+        assert!(matches!(e[1], Entry::Row { number: 5, .. }));
     }
 
     #[test]

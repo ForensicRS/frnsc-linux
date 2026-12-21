@@ -128,7 +128,7 @@ const DATE_TXT_BYTES: u64 = 4096;
 
 /// The offset from UTC, in seconds, of the host that was collected: `Some(0)` only when the collection
 /// says UTC (the `Time zone:` line of `uac.log` names a UTC zone, or, when it has no such line,
-/// `live_response/system/date.txt` prints `UTC` or `+0000`); `None` for any other zone and for a
+/// `live_response/system/date.txt` prints the word `UTC`; a numeric `+0000` is not enough, a GMT or BST host prints it too); `None` for any other zone and for a
 /// collection that says nothing (a log time's own `+0000` is the time of the collector, not the host's zone).
 pub fn utc_offset_seconds(fs: &dyn FileSystem, layout: &Layout) -> Option<i32> {
     let marker = layout.marker.as_ref()?;
@@ -155,7 +155,7 @@ pub fn utc_offset_seconds(fs: &dyn FileSystem, layout: &Layout) -> Option<i32> {
         .ok()?;
     String::from_utf8_lossy(&text)
         .split_ascii_whitespace()
-        .any(|w| w == "UTC" || w == "+0000")
+        .any(|w| w == "UTC")
         .then_some(0)
 }
 
@@ -172,6 +172,8 @@ const UAC_EXTRAS: &[(Extra, &str)] = &[
     ),
     (Extra::Processes, "live_response/process/ps_auxwww.txt"),
     (Extra::Processes, "live_response/process/ps.txt"),
+    (Extra::Processes, "live_response/process/ps_-ef.txt"),
+    (Extra::Processes, "live_response/process/ps_-efl.txt"),
     (
         Extra::Processes,
         "live_response/process/running_processes_full_paths.txt",

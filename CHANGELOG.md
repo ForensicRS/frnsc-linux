@@ -11,11 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `linux.processes` reads the ps lists of a collection (UAC's `live_response/process/`) with the header on
   their first line deciding the columns (`PID USER STARTED COMMAND`, `PID USER ELAPSED COMMAND`, `ps aux`,
-  `ps -ef`/`-efl`, plain `ps`): `process.pid`, `process.parent.pid`, `user.name` (`user.id` for a numeric
-  user), `process.command_line` (spaces, tabs and UTF-8 kept; invalid bytes set
+  `ps -ef`/`-efl`, plain `ps`; UAC's `ps_-ef.txt` and `ps_-efl.txt` give `process.parent.pid` to the other files' rows): `process.pid`, `process.parent.pid`, `user.name` (`user.id` for a numeric
+  user), `process.command_line` (a command in brackets sets `linux.processes.bracketed`, never a kernel-thread claim; spaces, tabs and UTF-8 kept; invalid bytes set
   `linux.processes.command_lossy`) and `linux.processes.source`. `process.start` and the record's time are set
-  only for an `lstart` column and a host the collection states to be UTC (`Time zone:` of `uac.log`, else
-  `date.txt`), otherwise the text is `linux.processes.start_raw` and there is no time; `etime` is
+  only for an `lstart` column and a host the collection states to be UTC (`Time zone:` of `uac.log`, else the word `UTC` in
+  `date.txt`; a bare `+0000` is not enough), otherwise the text is `linux.processes.start_raw` and there is no time; `etime` is
   `process.uptime` in seconds. The first ps file is primary; the others and `running_processes_full_paths.txt` only
   add missing fields by pid (`linux.processes.joined`; `process.executable`, `linux.processes.exe_deleted`)
   through a map of at most 1,000,000 pids. Lines are cut at 16 MiB (`linux.processes.truncated`), files read to

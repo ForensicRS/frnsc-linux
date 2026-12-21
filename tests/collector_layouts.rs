@@ -558,3 +558,40 @@ fn a_generic_root_has_no_known_offset() {
     let vfs = InMemoryVirtualFileSystem::new().with_file("etc/os-release", "ID=debian\n");
     assert_eq!(offset(vfs), None);
 }
+
+#[test]
+fn ps_ef_and_efl_come_after_ps_and_before_the_exe_list() {
+    let vfs = uac_vfs("")
+        .with_file("live_response/process/ps_-ef.txt", "x\n")
+        .with_file("live_response/process/ps_-efl.txt", "x\n")
+        .with_file(
+            "live_response/process/running_processes_full_paths.txt",
+            "x\n",
+        );
+    let layout = detect(&vfs).unwrap().unwrap();
+    assert_eq!(
+        paths(&layout, Extra::Processes),
+        [
+            "/live_response/process/ps_-axo_pid_user_lstart_args.txt",
+            "/live_response/process/ps.txt",
+            "/live_response/process/ps_-ef.txt",
+            "/live_response/process/ps_-efl.txt",
+            "/live_response/process/running_processes_full_paths.txt",
+        ]
+    );
+}
+
+#[test]
+fn a_date_txt_with_gmt_or_a_bare_offset_gives_no_utc_offset() {
+    let line = "2026-08-01 09:34:25 +0000 INF x\n";
+    for date in [
+        "Sat Dec 12 09:38:47 GMT +0000 2026\n",
+        "Sat Dec 12 09:38:47 +0000 2026\n",
+    ] {
+        assert_eq!(
+            offset(zone_vfs(line, &[("live_response/system/date.txt", date)])),
+            None,
+            "{date}"
+        );
+    }
+}

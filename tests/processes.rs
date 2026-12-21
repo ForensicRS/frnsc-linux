@@ -107,8 +107,10 @@ fn lstart_with_a_known_utc_offset_gives_the_start_time() {
     );
     assert_eq!(rs[0].field_as_u64("linux.processes.line_number"), Some(2));
     assert_eq!(rs[1].field_as_str(PROCESS_COMMAND_LINE), Some("[kthreadd]"));
-    assert!(rs[1].field("linux.processes.kernel_thread").is_some());
-    assert!(rs[0].field("linux.processes.kernel_thread").is_none());
+    assert!(rs[1].field("linux.processes.bracketed").is_some());
+    assert!(rs[0].field("linux.processes.bracketed").is_none());
+    // A bracketed command is only what argv says: it is never called a kernel thread.
+    assert!(rs[1].field("linux.processes.kernel_thread").is_none());
     assert_eq!(
         rs[2].field_as_str(PROCESS_COMMAND_LINE),
         Some("nginx: worker process  -g 'a\tb'")
@@ -390,4 +392,103 @@ fn it_is_registered_with_the_standard_parsers() {
         .map(|p| p.descriptor().id.to_string())
         .collect();
     assert!(ids.iter().any(|i| i == "linux.processes"), "{ids:?}");
+}
+
+const EF_FILE: &str = "live_response/process/ps_-ef.txt";
+const EF: &str = "UID          PID    PPID  C STIME TTY          TIME CMD\n\
+root           1       0  0 09:28 ?        00:00:03 /sbin/init\n\
+root           2       0  0 09:28 ?        00:00:00 [kthreadd]\n\
+www-data     311       1  0 09:28 ?        00:00:00 nginx: worker\n";
+
+#[test]
+fn an_lstart_primary_takes_the_parent_pid_from_ps_ef() {
+    let items = run(uac(UTC_LOG, &[(LSTART_FILE, LSTART), (EF_FILE, EF)]));
+    let rs = records(&items);
+    assert_eq!(rs.len(), 3);
+    assert_eq!(rs[0].field_as_u64(PROCESS_PARENT_PID), Some(0));
+    assert_eq!(rs[2].field_as_u64(PROCESS_PARENT_PID), Some(1));
+    assert!(format!("{:?}", rs[2].field("linux.processes.joined")).contains("ppid<-ps_-ef.txt"));
+    // The start still comes from the primary's own column.
+    assert_eq!(
+        rs[2].field_as_date(PROCESS_START).unwrap().to_unix_secs(),
+        1_700_000_040
+    );
+}
+
+#[test]
+fn a_date_txt_that_says_gmt_or_only_plus_0000_is_not_utc() {
+    for date in [
+        "Sat Dec 12 09:38:47 GMT +0000 2026\n",
+        "Sat Dec 12 09:38:47 +0000 2026\n",
+    ] {
+        let items = run(uac(
+            NO_ZONE_LOG,
+            &[
+                (LSTART_FILE, LSTART),
+                ("live_response/system/date.txt", date),
+            ],
+        ));
+        let rs = records(&items);
+        assert_eq!(rs.len(), 3);
+        assert!(rs[0].field(PROCESS_START).is_none() && rs[0].field(TIMESTAMP).is_none());
+        assert_eq!(
+            rs[0].field_as_str("linux.processes.start_raw"),
+            Some("Tue Nov 14 22:13:20 2023")
+        );
+    }
+}
+
+#[test]
+fn the_start_text_keeps_the_padding_ps_printed() {
+    let lstart = "    PID USER                      STARTED COMMAND\n\
+                  1 root     Sat Aug  1 09:28:45 2026 /sbin/init\n";
+    let items = run(uac(NO_ZONE_LOG, &[(LSTART_FILE, lstart)]));
+    assert_eq!(
+        records(&items)[0].field_as_str("linux.processes.start_raw"),
+        Some("Sat Aug  1 09:28:45 2026")
+    );
+}
+
+#[test]
+fn an_unusable_or_empty_primary_falls_through_to_the_next_ps_file() {
+    for bad in ["garbage here\n", ""] {
+        let items = run(uac(UTC_LOG, &[(LSTART_FILE, bad), (ETIME_FILE, ETIME)]));
+        assert_eq!(errors(&items).len(), 1, "{:?}", errors(&items));
+        let rs = records(&items);
+        assert_eq!(rs.len(), 4);
+        assert_eq!(
+            rs[0].field_as_str("linux.processes.source"),
+            Some("ps_-axo_pid_user_etime_args.txt")
+        );
+        // The file that was given up on is not joined from either.
+        assert!(rs[0].field("linux.processes.joined").is_none());
+    }
+}
+
+#[test]
+fn a_joined_start_replaces_the_primary_s_unreadable_one() {
+    let primary = "    PID USER STARTED COMMAND\n 1 root Sat Foo  1 09:28:46 2026 /sbin/init\n";
+    let items = run(uac(
+        UTC_LOG,
+        &[(LSTART_FILE, primary), (ETIME_FILE, LSTART)],
+    ));
+    let rs = records(&items);
+    assert_eq!(rs.len(), 1);
+    assert_eq!(
+        rs[0].field_as_date(PROCESS_START).unwrap().to_unix_secs(),
+        1_700_000_000
+    );
+    assert!(rs[0].field("linux.processes.bad_fields").is_none());
+    assert!(format!("{:?}", rs[0].field("linux.processes.joined")).contains("start<-"));
+}
+
+#[test]
+fn every_row_of_a_duplicate_pid_gets_the_executable() {
+    let body = "    PID USER ELAPSED COMMAND\n 1 root 00:01 a\n 1 root 00:02 b\n";
+    let items = run(uac(UTC_LOG, &[(ETIME_FILE, body), (EXE_FILE, EXE)]));
+    let rs = records(&items);
+    assert_eq!(rs.len(), 2);
+    assert!(rs
+        .iter()
+        .all(|r| r.field_as_str(PROCESS_EXECUTABLE) == Some("/usr/lib/systemd/systemd")));
 }
