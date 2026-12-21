@@ -17,7 +17,7 @@ host, time zone and start time from `uac.log`). `linux.bodyfile` streams the col
 bodyfile (one record per file with `file.mtime`/`file.ctime` and the other times, none invented for a `0`, `-1` or empty one). `linux.processes` reads the collection's `ps` lists (header-driven: `lstart`, `etime`,
 `aux`, `-ef` shapes) with pid, parent, user and command line; `process.start` only when the collection says the
 host was UTC (else the raw text, no time), `process.uptime` for `etime`, and `process.executable` from
-`running_processes_full_paths.txt` by pid. `linux.sockets` reads the collection's `ss`, `lsof -nPli` and `/proc/net` dumps (IPv4/IPv6, scope ids, one record per pid holding a socket, deduplicated; `ss` first, the others only when it gave nothing), with `source.*`, `destination.*`, `network.*`, `process.*` and `user.*` fields and no time.
+`running_processes_full_paths.txt` by pid. `linux.sockets` reads the collection's `ss`, `lsof -nPli` and `/proc/net` dumps (IPv4/IPv6, scope ids, one record per pid holding a socket, deduplicated; `ss` first, the others only when it gave nothing), with `source.*`, `destination.*`, `network.*`, `process.*` and `user.*` fields and no time. `linux.hashes` reads the `md5sum`/`sha1sum` lists of executables and running processes (`<hex>  <path>` or `<hex> *<path>`; the algorithm comes from the digest length; one record per line with `file.path`, `file.hash.md5`/`sha1`/`sha256` and `linux.hashes.source`, no time, no merge across lists).
 
 ## Development
 

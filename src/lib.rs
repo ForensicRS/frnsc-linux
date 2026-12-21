@@ -16,11 +16,13 @@
 //! (`linux.collector`) detects what kind of Linux collection a filesystem holds and where, and
 //! [`bodyfile::BodyfileParserFactory`] (`linux.bodyfile`) streams its mactime bodyfile and
 //! [`processes::ProcessesParserFactory`] (`linux.processes`) its ps process lists and
-//! [`sockets::SocketsParserFactory`] (`linux.sockets`) its `ss`, `lsof` and `/proc/net` socket lists.
+//! [`sockets::SocketsParserFactory`] (`linux.sockets`) its `ss`, `lsof` and `/proc/net` socket lists and
+//! [`hashes::HashesParserFactory`] (`linux.hashes`) its executable and running-process hash lists.
 
 pub mod bodyfile;
 pub mod collector;
 pub mod containers;
+pub mod hashes;
 pub mod identity;
 mod ini;
 #[cfg(feature = "journal")]
@@ -59,6 +61,7 @@ pub fn standard_parsers() -> Vec<Arc<dyn ArtifactParserFactory>> {
         Arc::new(bodyfile::BodyfileParserFactory::new()),
         Arc::new(processes::ProcessesParserFactory::new()),
         Arc::new(sockets::SocketsParserFactory::new()),
+        Arc::new(hashes::HashesParserFactory::new()),
     ];
     #[cfg(feature = "journal")]
     parsers.push(Arc::new(journal::JournalParserFactory::new()));
