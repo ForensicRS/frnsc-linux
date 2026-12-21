@@ -248,3 +248,20 @@ fn real_uac_bodyfile_streams_every_line() {
     assert_eq!(items.len(), lines);
     assert!(items.iter().all(|i| i.is_ok()));
 }
+
+#[test]
+fn crlf_line_ends_keep_the_last_time_and_blank_crlf_lines_are_skipped() {
+    let items = run(uac_with_bodyfile(
+        "0|/a|1|-rw-r--r--|0|0|1|1|2|3|4\r\n\r\n# note\r\n0|/b|2|-rw-r--r--|0|0|1|1|2|3|5\r\n",
+    ));
+    assert_eq!(items.len(), 2, "{items:?}");
+    let rs = records(&items);
+    assert_eq!(
+        rs[0].field_as_date("file.created").unwrap().to_unix_secs(),
+        4
+    );
+    assert_eq!(
+        rs[1].field_as_date("file.created").unwrap().to_unix_secs(),
+        5
+    );
+}

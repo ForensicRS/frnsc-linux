@@ -208,6 +208,7 @@ impl PsHeader {
 }
 
 /// Who runs a process: a name, or the numeric id ps prints when it has no name.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PsUser {
     Name(String),
@@ -215,6 +216,7 @@ pub enum PsUser {
 }
 
 /// `lstart`: local time of the collected host, no zone.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalTime {
     pub year: u16,
@@ -454,6 +456,7 @@ pub fn parse_ps_line(header: &PsHeader, line: &str) -> Result<PsRow, PsError> {
 }
 
 /// A `/proc/<pid>/exe -> target` line of `ls -l`.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExeLink {
     pub pid: u32,
@@ -997,7 +1000,12 @@ fn is_header_error(error: &PsError) -> bool {
 
 /// Reads the head of a ps file: `None` when it has a usable header and a first line to go on, else the
 /// error that says why it cannot be the primary.
-fn probe(fs: &dyn FileSystem, path: &FPath, limits: &Limits) -> Option<ForensicError> {
+fn probe(
+    fs: &dyn FileSystem,
+    path: &FPath,
+    limits: &Limits,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<ForensicError> {
     let file = match fs.open(path) {
         Ok(file) => file,
         Err(e) => return Some(e.with_path(path.to_owned())),
@@ -1006,7 +1014,7 @@ fn probe(fs: &dyn FileSystem, path: &FPath, limits: &Limits) -> Option<ForensicE
         "ps output",
         format!("{PARSER_ID}: {path}: no header or no process rows"),
     ));
-    scan_ps(file, limits, &|| false, &mut |entry| {
+    scan_ps(file, limits, cancelled, &mut |entry| {
         if let Entry::Bad { error, .. } = &entry {
             if is_header_error(error) {
                 verdict = problem(path, limits, entry);
@@ -1063,7 +1071,7 @@ impl ArtifactParserFactory for ProcessesParserFactory {
         let mut passed_over: Vec<FPathBuf> = Vec::new();
         let mut chosen: Option<FPathBuf> = None;
         for path in files.iter().filter(|p| !is_exe_file(p)) {
-            match probe(fs.as_ref(), path, &limits) {
+            match probe(fs.as_ref(), path, &limits, &|| cancellation.is_cancelled()) {
                 None => {
                     chosen = Some(path.clone());
                     break;

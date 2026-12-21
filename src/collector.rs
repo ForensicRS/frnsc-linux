@@ -90,6 +90,7 @@ impl Extra {
 
 /// Where the Linux root, the collector's extras and its marker are, relative to the filesystem
 /// given to [`detect`].
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct Layout {
     pub collector: Collector,

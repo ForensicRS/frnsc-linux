@@ -340,6 +340,10 @@ pub(crate) fn scan<R: Read>(
         if number & (CANCEL_EVERY - 1) == 0 && cancelled() {
             return;
         }
+        // CRLF line ends (a collection that went through a Windows tool): the \r is not part of a field.
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
         if buf.is_empty() || buf.first() == Some(&b'#') {
             continue;
         }
