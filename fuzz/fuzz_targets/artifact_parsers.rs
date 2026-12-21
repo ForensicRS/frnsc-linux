@@ -6,9 +6,12 @@
 //! keys, cron/at/anacron/timers, systemd units and SysV scripts, identity files, utmp/wtmp/lastlog
 //! and journald.
 //!
-//! The first input byte picks which artifact the rest is written as (see `SLOTS`); for the slots
-//! with a companion file (Docker's log and `config.v2.json`), the body is split at the first
-//! `\0\xff` into the main file and the companion.
+//! The first input byte picks which artifact the rest is written as (see `SLOTS` then
+//! `UAC_SLOTS`); for the slots with a companion file (Docker's log and `config.v2.json`), the body
+//! is split at the first `\0\xff` into the main file and the companion. The `UAC_SLOTS` are the
+//! text outputs of a UAC collection (bodyfile, ps, ss/lsof//proc/net, hash lists): they are not in
+//! the artifact catalog, so the file is written into a synthetic UAC tree (`uac.log`, `[root]`)
+//! that `frnsc_linux::collector::detect` recognises.
 #![no_main]
 
 use std::borrow::Cow;
@@ -191,6 +194,41 @@ const SLOTS: &[(&str, &str, &str, Option<&str>)] = &[
     ),
 ];
 
+/// `(file of a UAC collection the input is written to, companion file)`; the companion lets the
+/// join logic (ps files merged by pid, lsof joined to /proc/net) see a second file.
+const UAC_SLOTS: &[(&str, Option<&str>)] = &[
+    ("bodyfile/bodyfile.txt", None),
+    (
+        "live_response/process/ps_-axo_pid_user_lstart_args.txt",
+        Some("live_response/process/ps_-ef.txt"),
+    ),
+    (
+        "live_response/process/ps_-axo_pid_user_etime_args.txt",
+        Some("live_response/process/running_processes_full_paths.txt"),
+    ),
+    ("live_response/process/ps_auxwww.txt", None),
+    (
+        "live_response/process/ps_-efl.txt",
+        Some("live_response/process/ps.txt"),
+    ),
+    ("live_response/network/ss_-anp.txt", None),
+    ("live_response/network/ss_-tanp.txt", None),
+    ("live_response/network/ss_-uanp.txt", None),
+    (
+        "live_response/network/lsof_-nPli.txt",
+        Some("live_response/network/proc_net_tcp.txt"),
+    ),
+    (
+        "live_response/network/proc_net_tcp6.txt",
+        Some("live_response/network/proc_net_udp.txt"),
+    ),
+    ("live_response/network/proc_net_udp6.txt", None),
+    ("hash_executables/hash_executables.md5", None),
+    ("hash_executables/hash_executables.sha1", None),
+    ("live_response/process/hash_running_processes.md5", None),
+    ("live_response/process/hash_running_processes.sha1", None),
+];
+
 fn catalog() -> Arc<dyn ArtifactCatalog> {
     static CATALOG: OnceLock<Arc<dyn ArtifactCatalog>> = OnceLock::new();
     CATALOG
@@ -235,8 +273,19 @@ fuzz_target!(|data: &[u8]| {
     let Some((&selector, body)) = data.split_first() else {
         return;
     };
-    let (_, _, path, companion) = SLOTS[selector as usize % SLOTS.len()];
+    let pick = selector as usize % (SLOTS.len() + UAC_SLOTS.len());
+    let (path, companion) = match SLOTS.get(pick) {
+        Some((_, _, path, companion)) => (*path, *companion),
+        None => UAC_SLOTS[pick - SLOTS.len()],
+    };
     let mut vfs = InMemoryVirtualFileSystem::new();
+    if pick >= SLOTS.len() {
+        vfs.add_file(
+            "uac.log",
+            b"2026-08-01 09:34:25 +0000 INF Unix-like Artifacts Collector 9.9.9\n".to_vec(),
+        );
+        vfs.add_file("[root]/etc/os-release", b"ID=debian\n".to_vec());
+    }
     match (companion, body.windows(2).position(|w| w == b"\0\xff")) {
         (Some(companion), Some(at)) => {
             vfs.add_file(path, body[..at].to_vec());

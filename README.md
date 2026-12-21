@@ -42,7 +42,8 @@ regression unit test built from a minimal synthetic input.
 | `utmp_records` | `unix::utmp::scan_records`, `scan_lastlog_records`, `parse_record` (both layouts), `parse_lastlog_record` |
 | `text_lines` | `log::text::scan_lines`, then each line through `log::syslog::parse_line` (+ `YearTracker`) and `log::audit::parse_line` |
 | `gzip_text` | `log::text::read_text_file`; asserts the result never passes `MAX_DECOMPRESSED_BYTES` (512 MiB) |
-| `artifact_parsers` | every `standard_parsers()` factory over an in-memory filesystem: the first byte picks the artifact (`SLOTS`), the rest is the file. Covers audit event grouping, Docker/CRI line reassembly, shell histories, accounts, SSH, schedules, units, identity, packages, utmp, journal |
+| `artifact_parsers` | every `standard_parsers()` factory over an in-memory filesystem: the first byte picks the artifact (`SLOTS`, then `UAC_SLOTS`), the rest is the file. Covers audit event grouping, Docker/CRI line reassembly, shell histories, accounts, SSH, schedules, units, identity, packages, utmp, journal, and the UAC text outputs (`linux.bodyfile`, `linux.processes`, `linux.sockets`, `linux.hashes`, written into a synthetic UAC tree) |
+| `collector_detect` | `collector::detect`, `utc_offset_seconds`, `Layout::chroot` and the `linux.collector` parser over a hostile tree (a list of paths) with a hostile `uac.log` |
 
 Two budgets keep `journal` bounded, never bypass them: `compress::MAX_DECOMPRESSED_SIZE` per field
 and the per-read `resolution_budget` in `journal/reader.rs` (a `DATA` object can be referenced by

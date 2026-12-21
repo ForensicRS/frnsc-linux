@@ -55,6 +55,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "collector_detect"
+path = "fuzz_targets/collector_detect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "artifact_parsers"
 path = "fuzz_targets/artifact_parsers.rs"
 test = false
