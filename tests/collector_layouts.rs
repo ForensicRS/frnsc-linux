@@ -317,6 +317,8 @@ fn the_parser_emits_one_record_for_uac() {
         1_785_576_865
     );
     assert!(r.field("linux.collector.extras").is_some());
+    assert!(r.field("linux.collector.truncated").is_none());
+    assert!(r.field("linux.collector.truncated_keys").is_none());
 }
 
 #[test]
@@ -378,6 +380,21 @@ fn uac_log_with_a_ten_megabyte_line_is_bounded() {
             <= 64 * 1024
     );
     assert_eq!(r.field_as_str("host.name"), Some("host-a.example"));
+    assert_eq!(r.field_as_bool("linux.collector.truncated"), Some(true));
+    let keys = format!("{:?}", r.field("linux.collector.truncated_keys"));
+    assert!(keys.contains("linux.collector.command_line") && !keys.contains("host.name"));
+}
+
+#[test]
+fn a_line_over_the_read_cap_is_flagged_and_the_next_line_still_read() {
+    let mut log = String::from("2026-08-01 09:34:25 +0000 INF Hostname: ");
+    log.push_str(&"h".repeat(17 * 1024 * 1024));
+    log.push_str("\n2026-08-01 09:34:25 +0000 INF System architecture: x86_64\n");
+    let items = run(uac_vfs("").with_file("uac.log", log));
+    let r = records(&items)[0];
+    assert_eq!(r.field_as_bool("linux.collector.truncated"), Some(true));
+    assert!(format!("{:?}", r.field("linux.collector.truncated_keys")).contains("host.name"));
+    assert_eq!(r.field_as_str("host.architecture"), Some("x86_64"));
 }
 
 #[test]
@@ -424,4 +441,49 @@ fn real_uac_sample_is_detected() {
     let items = run(fs);
     assert_eq!(items.len(), 1);
     assert!(items[0].is_ok());
+}
+
+/// A UAC folder `a` (2 entries) beside `fillers` other root entries: it is reached with
+/// `1 + fillers + 2` entries read. `[root]` sorts before `uac.log`, so one entry short loses the marker.
+fn budget_tree(fillers: usize) -> InMemoryVirtualFileSystem {
+    let mut vfs = InMemoryVirtualFileSystem::new()
+        .with_file("a/uac.log", "")
+        .with_file("a/[root]/etc/os-release", "x");
+    for i in 0..fillers {
+        vfs.add_file(format!("f{i:05}"), "");
+    }
+    vfs
+}
+
+#[test]
+fn a_uac_folder_at_exactly_the_entry_budget_is_found_and_one_past_is_not() {
+    let at_edge = budget_tree(MAX_DIR_ENTRIES - 3);
+    let layout = detect(&at_edge).unwrap().unwrap();
+    assert_eq!(layout.collector, Collector::Uac);
+    assert_eq!(layout.root.as_str(), "/a/[root]");
+    let past = budget_tree(MAX_DIR_ENTRIES - 2);
+    assert!(detect(&past).unwrap().is_none());
+}
+
+#[test]
+fn the_entry_budget_is_shared_by_every_directory() {
+    // "a" uses the rest of the budget; a per-directory budget would still reach the UAC folder in "b".
+    let mut vfs = InMemoryVirtualFileSystem::new()
+        .with_file("b/uac.log", "")
+        .with_file("b/[root]/etc/os-release", "x");
+    for i in 0..(MAX_DIR_ENTRIES - 2) {
+        vfs.add_file(format!("a/f{i:05}"), "");
+    }
+    let fs = LinkFs::new(vfs, &[]);
+    assert!(detect(&fs).unwrap().is_none());
+    assert_eq!(fs.entries.load(Ordering::SeqCst), MAX_DIR_ENTRIES);
+}
+
+#[test]
+fn candidate_directories_sort_by_path_component() {
+    // As strings "/a-b/x" < "/a/z" ('-' < '/'); by component "a" < "a-b", so /a/z wins the tie.
+    let vfs = InMemoryVirtualFileSystem::new()
+        .with_file("a-b/x/etc/os-release", "x")
+        .with_file("a/z/etc/os-release", "x");
+    assert_eq!(detect(&vfs).unwrap().unwrap().root.as_str(), "/a/z");
 }

@@ -247,7 +247,8 @@ pub fn detect(fs: &dyn FileSystem) -> ForensicResult<Option<Layout>> {
         if next.is_empty() || budget == 0 {
             break;
         }
-        next.sort();
+        // By path components, so "/a/z" comes before "/a-b/x" (a plain string sort puts "-" first).
+        next.sort_by(|a, b| a.split('/').cmp(b.split('/')));
         level = next;
     }
     Ok(None)
@@ -289,6 +290,8 @@ struct UacLog {
     hostname: Option<String>,
     timezone: Option<String>,
     architecture: Option<String>,
+    /// Output fields whose value came from a line cut at a size cap, in the order met.
+    truncated_keys: Vec<&'static str>,
 }
 
 /// `2026-08-01 09:34:25 +0000`: date, time and numeric offset.
@@ -309,7 +312,7 @@ fn parse_log_time(date: &str, time: &str, zone: &str) -> Option<ForensicTimestam
     crate::containers::time::parse_rfc3339_nano(&rfc)
 }
 
-fn parse_log_line(log: &mut UacLog, first: bool, line: &str) {
+fn parse_log_line(log: &mut UacLog, first: bool, cut: bool, line: &str) {
     let mut parts = line.splitn(5, ' ');
     let (Some(date), Some(time), Some(zone), Some(_level), Some(message)) = (
         parts.next(),
@@ -324,38 +327,51 @@ fn parse_log_line(log: &mut UacLog, first: bool, line: &str) {
         log.started = parse_log_time(date, time, zone);
     }
     let message = message.trim();
-    let keep = |slot: &mut Option<String>, value: &str| {
+    let mut flagged: Option<&'static str> = None;
+    let mut keep = |slot: &mut Option<String>, value: &str, key: &'static str| {
         if slot.is_none() {
             *slot = Some(value.trim().to_string());
+            if cut {
+                flagged = Some(key);
+            }
         }
     };
     if let Some(v) = message.strip_prefix("Unix-like Artifacts Collector ") {
-        keep(&mut log.version, v);
+        keep(&mut log.version, v, "linux.collector.version");
     } else if let Some(v) = message.strip_prefix("Command line:") {
-        keep(&mut log.command_line, v);
+        keep(&mut log.command_line, v, "linux.collector.command_line");
     } else if let Some(v) = message.strip_prefix("Hostname:") {
-        keep(&mut log.hostname, v);
+        keep(&mut log.hostname, v, "host.name");
     } else if let Some(v) = message.strip_prefix("Time zone:") {
-        keep(&mut log.timezone, v);
+        keep(&mut log.timezone, v, "linux.collector.timezone");
     } else if let Some(v) = message.strip_prefix("System architecture:") {
-        keep(&mut log.architecture, v);
+        keep(&mut log.architecture, v, "host.architecture");
+    }
+    if let Some(key) = flagged {
+        log.truncated_keys.push(key);
     }
 }
 
 /// Reads one line of at most [`MAX_LINE_BYTES`] into `buf` (terminator stripped); the rest of a longer
-/// line is skipped without being kept. `false` at end of input.
-fn read_capped_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::Result<bool> {
+/// line is skipped without being kept. `None` at end of input; otherwise `Some(cut)`, where `cut` says
+/// the line was longer than what `buf` keeps (the read cap, or [`MAX_VALUE_BYTES`]).
+fn read_capped_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<bool>> {
     buf.clear();
     let n = (&mut *reader)
         .take(MAX_LINE_BYTES as u64 + 1)
         .read_until(b'\n', buf)?;
     if n == 0 {
-        return Ok(false);
+        return Ok(None);
     }
+    let mut cut = false;
     if buf.last() == Some(&b'\n') {
         buf.pop();
     } else if buf.len() > MAX_LINE_BYTES {
         buf.truncate(MAX_LINE_BYTES);
+        cut = true;
         loop {
             let available = reader.fill_buf()?;
             if available.is_empty() {
@@ -376,8 +392,9 @@ fn read_capped_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::R
     if buf.last() == Some(&b'\r') {
         buf.pop();
     }
+    cut |= buf.len() > MAX_VALUE_BYTES;
     buf.truncate(MAX_VALUE_BYTES);
-    Ok(true)
+    Ok(Some(cut))
 }
 
 fn read_uac_log(fs: &dyn FileSystem, path: &FPath) -> ForensicResult<UacLog> {
@@ -389,14 +406,12 @@ fn read_uac_log(fs: &dyn FileSystem, path: &FPath) -> ForensicResult<UacLog> {
     let mut buf = Vec::new();
     let mut number = 0usize;
     while number < MAX_LOG_LINES {
-        let more = read_capped_line(&mut reader, &mut buf).map_err(|e| {
+        let cut = read_capped_line(&mut reader, &mut buf).map_err(|e| {
             ForensicError::io_error_with_source(e, format!("{PARSER_ID}: reading {path}"))
         })?;
-        if !more {
-            break;
-        }
+        let Some(cut) = cut else { break };
         number += 1;
-        parse_log_line(&mut log, number == 1, &String::from_utf8_lossy(&buf));
+        parse_log_line(&mut log, number == 1, cut, &String::from_utf8_lossy(&buf));
     }
     Ok(log)
 }
@@ -507,6 +522,15 @@ impl ArtifactParserFactory for CollectorParserFactory {
                     if let Some(v) = log.architecture {
                         data.set("host.architecture", v);
                     }
+                    if !log.truncated_keys.is_empty() {
+                        data.set("linux.collector.truncated", true);
+                        let keys: Vec<Text> = log
+                            .truncated_keys
+                            .iter()
+                            .map(|k| Text::from(k.to_string()))
+                            .collect();
+                        data.set("linux.collector.truncated_keys", keys);
+                    }
                 }
                 Some(Err(e)) => log_error = Some(e),
                 None => {}
@@ -546,19 +570,32 @@ mod tests {
         bytes.extend_from_slice(b"\nnext\r\n");
         let mut reader = BufReader::new(&bytes[..]);
         let mut buf = Vec::new();
-        assert!(read_capped_line(&mut reader, &mut buf).unwrap());
+        assert_eq!(read_capped_line(&mut reader, &mut buf).unwrap(), Some(true));
         assert_eq!(buf.len(), MAX_VALUE_BYTES);
-        assert!(read_capped_line(&mut reader, &mut buf).unwrap());
+        assert_eq!(
+            read_capped_line(&mut reader, &mut buf).unwrap(),
+            Some(false)
+        );
         assert_eq!(buf, b"next");
-        assert!(!read_capped_line(&mut reader, &mut buf).unwrap());
+        assert_eq!(read_capped_line(&mut reader, &mut buf).unwrap(), None);
     }
 
     #[test]
     fn log_lines_fill_the_fields_first_wins() {
         let mut log = UacLog::default();
-        parse_log_line(&mut log, true, "2026-08-01 09:34:25 +0000 INF Hostname: a");
-        parse_log_line(&mut log, false, "2026-08-01 09:34:26 +0000 INF Hostname: b");
-        parse_log_line(&mut log, false, "short");
+        parse_log_line(
+            &mut log,
+            true,
+            false,
+            "2026-08-01 09:34:25 +0000 INF Hostname: a",
+        );
+        parse_log_line(
+            &mut log,
+            false,
+            false,
+            "2026-08-01 09:34:26 +0000 INF Hostname: b",
+        );
+        parse_log_line(&mut log, false, false, "short");
         assert_eq!(log.hostname.as_deref(), Some("a"));
         assert!(log.started.is_some());
     }

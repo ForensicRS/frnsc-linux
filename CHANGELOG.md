@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lists); `Layout::chroot` roots a filesystem at the Linux root.
 - `linux.collector` emits that layout as one record per host, and for UAC the collector version,
   command line, host name, time zone and architecture from the first 4,000 lines of `uac.log`;
-  the record's time is the first log line's, and absent when that line has none.
+  the record's time is the first log line's, and absent when that line has none. A `uac.log` line
+  cut at the size caps sets `linux.collector.truncated` and lists the cut fields in
+  `linux.collector.truncated_keys`.
 - `linux.units` reports a systemd unit linked to `/dev/null` as masked (one record,
   `linux.units.systemd.masked = true`), instead of an error that the file was not found: masking
   is how a service is silenced. Every unit file that is a symlink carries its stored target in
