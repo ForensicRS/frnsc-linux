@@ -60,6 +60,29 @@ const KINDS: &[&str] = &[
     "bash", "zsh", "fish", "sh", "python", "mysql", "less", "unknown",
 ];
 
+/// The files of `definition` for every OS these shells run on. `resolve_artifact` expands a
+/// definition for Windows whenever it lists Windows (for WSL), which would leave the Linux and
+/// macOS paths of the same definition unsearched, with no error. A source's OS is not known
+/// here, so all three are tried; a file matched twice is read once.
+fn resolve_every_os(
+    ctx: &ParseContext<'_>,
+    definition: &str,
+) -> ForensicResult<ArtifactResolution> {
+    let mut all = ctx.resolve_artifact_for(definition, Os::Linux)?;
+    for os in [Os::Darwin, Os::Windows] {
+        let more = ctx.resolve_artifact_for(definition, os)?;
+        all.files.extend(more.files);
+        all.errors.extend(more.errors);
+        for unresolved in more.unresolved {
+            if !all.unresolved.contains(&unresolved) {
+                all.unresolved.push(unresolved);
+            }
+        }
+        all.notes.extend(more.notes);
+    }
+    Ok(all)
+}
+
 /// Resolves the shell-history sub-format for a file matched under `definition`. Single-shell
 /// definitions map directly; the two multi-shell definitions fall back to the resolved filename.
 fn shell_kind(definition: &str, path: &FPath) -> &'static str {
@@ -420,7 +443,7 @@ impl ArtifactParserFactory for ShellHistoryParserFactory {
         let mut head: Vec<ForensicResult<ForensicData>> = Vec::new();
         let mut targets: BTreeMap<FPathBuf, &'static str> = BTreeMap::new();
         for definition in DEFINITIONS.iter().copied() {
-            let resolution = match ctx.resolve_artifact(definition) {
+            let resolution = match resolve_every_os(ctx, definition) {
                 Ok(resolution) => resolution,
                 Err(e) => {
                     head.push(Err(e));
@@ -755,6 +778,55 @@ mod factory_tests {
         let parser = ShellHistoryParserFactory::new();
         assert!(parser.can_parse(&ctx));
         collect_run(parser.open(&ctx).unwrap()).unwrap()
+    }
+
+    /// The shape the ForensicArtifacts definition really has: Linux and macOS paths, and a
+    /// Windows one for WSL. `forensic-rs` expands such a definition for Windows by default.
+    #[test]
+    fn a_definition_that_also_covers_windows_is_searched_for_every_os_it_names() {
+        fn source(path: &'static str, separator: Separator, os: &'static [Os]) -> SourceEntry {
+            SourceEntry {
+                source: ArtifactSource::File {
+                    paths: Cow::Owned(vec![Cow::Borrowed(path)]),
+                    separator,
+                },
+                supported_os: Cow::Borrowed(os),
+            }
+        }
+        let bash = ArtifactDefinition {
+            name: Cow::Borrowed("BashShellHistoryFile"),
+            aliases: Cow::Borrowed(&[]),
+            doc: Cow::Borrowed(""),
+            sources: Cow::Owned(vec![
+                source("/home/*/.bash_history", Separator::Slash, &[Os::Linux]),
+                source("/Users/*/.bash_history", Separator::Slash, &[Os::Darwin]),
+                source(
+                    r"C:\wsl\home\*\.bash_history",
+                    Separator::Backslash,
+                    &[Os::Windows],
+                ),
+            ]),
+            supported_os: Cow::Borrowed(&[Os::Darwin, Os::Linux, Os::Windows]),
+            urls: Cow::Borrowed(&[]),
+        };
+        let vfs = InMemoryVirtualFileSystem::new()
+            .with_file("home/alice/.bash_history", b"linux\n".to_vec())
+            .with_file("Users/bob/.bash_history", b"mac\n".to_vec())
+            .with_file("wsl/home/carol/.bash_history", b"wsl\n".to_vec());
+        let sources = TriageSources::builder()
+            .vfs(Arc::new(vfs))
+            .acquisition(Acquisition::ImageRead)
+            .catalog(Arc::new(SliceCatalog::new(vec![bash]).unwrap()))
+            .build();
+
+        let items = run(&sources);
+        let mut commands: Vec<&str> = items
+            .iter()
+            .filter_map(|i| i.as_ref().ok())
+            .filter_map(|r| r.field_as_str("linux.shell_history.command"))
+            .collect();
+        commands.sort_unstable();
+        assert_eq!(commands, ["linux", "mac", "wsl"]);
     }
 
     #[test]

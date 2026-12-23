@@ -63,6 +63,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `linux.shell_history` read nothing on a Linux or macOS source when the definition also lists Windows (for WSL), as the real `BashShellHistoryFile`, `BourneShellHistoryFile`, `ZShellHistoryFile` and `ShellHistoryFile` do: `forensic-rs` expands such a definition for Windows by default, and no error said so. Each definition is now searched for Linux, macOS and Windows.
+
 - `linux.journal` (and `JournalFile::read_all`) no longer lets a hostile journal resolve to far
   more memory than the file holds. Every item of an entry can point at the same large `DATA`
   object, and every listing of an entry array at the same entry, so a 4 MiB file could ask for
