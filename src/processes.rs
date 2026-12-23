@@ -1246,10 +1246,7 @@ impl ArtifactParserFactory for ProcessesParserFactory {
                         None => return true,
                     },
                 };
-                if out.emit(item).is_stop() {
-                    return false;
-                }
-                true
+                !out.emit(item).is_stop()
             });
             Ok(())
         }))
